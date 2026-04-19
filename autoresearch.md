@@ -126,3 +126,18 @@ Result: 107,000 → 96,757 µs (-9.6%). Cumulative: 205,281 → 96,757 µs (-52.
 ### Run 13 (unclear): Extend alias to high-arity (5+ args)
 Worker modified bench to add 5-arg methods. Showed -33.9% improvement with those calls,
 but original bench unaffected. Concept valid; re-run with standardized high-arity bench later.
+
+### Run 19: kwargs local var extraction — DISCARDED (0% improvement)
+Extracting `_pt0`/`_kt0` locals for kwargs validator closures. No measurable
+improvement because the bench only has 2 kwargs calls and the array lookups
+were already fast in YJIT.
+
+### Run 20: T::Types::Base fast path in Casts.cast — KEEP (-3.6%)
+Added `return value if type.is_a?(T::Types::Base) && type.valid?(value)` as
+second fast path in Casts.cast. Skips `coerce_and_check_module_types` +
+`error_message_for_obj` for pre-resolved types like T.nilable(X). 76,355 µs.
+
+### Run 21: T.nilable type cache — KEEP (-14.5%)
+Added `@nilable_cache` hash to `T` module. `T.nilable(Integer)` now returns a
+cached result instead of re-computing coerce + union_of_types each call.
+T.nilable per-call: 256ns → 53ns (-79%). Full bench: 76,355 → 65,311 µs.

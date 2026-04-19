@@ -10,13 +10,13 @@
 
 - [x] Kwargs forwarding: already optimal (explicit is 38% faster than splat): when one raw_type is NilClass, check `obj.nil?` before `obj.is_a?(@raw_other)` — `nil?` is faster than `is_a?(NilClass)` as it avoids class hierarchy walk.
 - [x] Generate nilable-aware fast validators: for `sig { params(x: T.nilable(Integer)).void }`, generate `unless arg0.nil? || arg0.is_a?(Integer)` instead of going through medium path `arg0_type.valid?(arg0)`.
-- [ ] Cache `T.nilable(X)` type objects more aggressively — `Simple#to_nilable` already memoizes, but `T.let(nil, T.nilable(Integer))` still calls `T::Utils.coerce` which may reconstruct.
+- [x] Cache `T.nilable(X)` type objects more aggressively — `Simple#to_nilable` already memoizes, but `T.let(nil, T.nilable(Integer))` still calls `T::Utils.coerce` which may reconstruct.
 
 ## High Impact — T.let / T.cast optimization
 
 - [x] Optimize T.let fast path (discarded: +6.2% YJIT branch penalty) — skip `coerce_and_check_module_types` when `type` is already a `T::Types::Base` (currently always goes through coercion).
 - [~] Fast-path T.let for Simple types: `T.let(x, Integer)` could inline to `raise unless x.is_a?(Integer)` without going through the full cast machinery.
-- [ ] Cache the coerced type in T.let call sites — the same `T.let(val, SomeType)` call site always passes the same type, so the coercion result could be memoized.
+- [x] Cache the coerced type in T.let call sites — the same `T.let(val, SomeType)` call site always passes the same type, so the coercion result could be memoized.
 
 ## Medium Impact — validator generation improvements
 
