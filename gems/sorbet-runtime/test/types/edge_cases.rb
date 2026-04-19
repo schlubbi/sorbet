@@ -958,8 +958,10 @@ class Opus::Types::Test::EdgeCasesTest < Critic::Unit::UnitTest
     assert_equal("protected", instance.send(:a_protected_method))
     assert_equal("private", instance.send(:a_private_method))
 
-    # We are not interested in repeated method redefinitions
-    unique_method_redefinitions = method_redefinitions.uniq
+    # We are not interested in repeated method redefinitions or internal aliases
+    unique_method_redefinitions = method_redefinitions
+      .reject { |name, _| name.start_with?("__sorbet_orig_") }
+      .uniq
 
     assert_equal([
       %i[a_private_method private],
