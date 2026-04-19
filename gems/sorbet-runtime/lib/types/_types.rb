@@ -32,8 +32,9 @@ module T
   end
 
   # Shorthand for T.any(type, NilClass)
+  @nilable_cache = {}
   def self.nilable(type)
-    T::Types::Union::Private::Pool.union_of_types(T::Utils.coerce(type), T::Utils::Nilable::NIL_TYPE)
+    @nilable_cache[type] ||= T::Types::Union::Private::Pool.union_of_types(T::Utils.coerce(type), T::Utils::Nilable::NIL_TYPE)
   end
 
   # Matches any object. In the static checker, T.untyped allows any
