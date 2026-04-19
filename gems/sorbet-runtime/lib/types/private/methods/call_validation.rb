@@ -692,8 +692,9 @@ module T::Private::Methods::CallValidation
       if type_kind == :fast
         return_raw_type = method_sig.effective_return_type.raw_type
         body_code = "#{check_code}\n__rv = #{call_expr}\nunless __rv.is_a?(_rt)\n  message = method_sig.effective_return_type.error_message_for_obj(__rv)\n  if message\n    CallValidation.report_error(method_sig, message, 'Return value', nil, method_sig.effective_return_type, __rv, caller_offset: -1)\n  end\nend\n__rv"
-      elsif type_kind == :medium && method_sig.effective_return_type.is_a?(T::Private::Types::SimplePairUnion)
-        # Inline pair union return check: direct is_a? vs dispatching valid?
+      elsif method_sig.effective_return_type.is_a?(T::Private::Types::SimplePairUnion)
+        # Inline pair union return check for both medium and nilable_fast paths:
+        # direct is_a? vs dispatching valid? (saves method dispatch + ivar loads)
         body_code = "#{check_code}\n__rv = #{call_expr}\nunless __rv.is_a?(_rt_a) || __rv.is_a?(_rt_b)\n  message = method_sig.effective_return_type.error_message_for_obj(__rv)\n  if message\n    CallValidation.report_error(method_sig, message, 'Return value', nil, method_sig.effective_return_type, __rv, caller_offset: -1)\n  end\nend\n__rv"
       else
         body_code = "#{check_code}\n__rv = #{call_expr}\nunless method_sig.effective_return_type.valid?(__rv)\n  message = method_sig.effective_return_type.error_message_for_obj(__rv)\n  if message\n    CallValidation.report_error(method_sig, message, 'Return value', nil, method_sig.effective_return_type, __rv, caller_offset: -1)\n  end\nend\n__rv"
@@ -738,8 +739,8 @@ module T::Private::Methods::CallValidation
     _nilable_objs = arg_nilable_objs
     _rt = return_raw_type
 
-    # For medium path with SimplePairUnion return types, extract raw modules
-    _rt_obj = (arg_type_objs && !return_raw_type) ? method_sig.effective_return_type : nil
+    # For medium/nilable_fast paths with SimplePairUnion return types, extract raw modules
+    _rt_obj = (!return_raw_type && method_sig.effective_return_type.is_a?(T::Private::Types::SimplePairUnion)) ? method_sig.effective_return_type : nil
 
     # Build local variable extraction code for the eval'd Proc closure.
     # _t0, _t1, ... for type checks; _to0, _to1, ... for nilable error objects.
