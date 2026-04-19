@@ -10,6 +10,11 @@ module T::Private
       # this call site alternates between Class and T::Types::Base receivers.
       return value if Module === type && value.is_a?(type)
 
+      # Fast path: nil value with a nilable SimplePairUnion (e.g. T.nilable(Integer)).
+      # nil? is a YJIT-optimized pointer compare (~1ns); skips valid? dispatch entirely.
+      # For non-nil values, nil? is false and this line costs ~1ns.
+      return value if value.nil? && T::Private::Types::SimplePairUnion === type && type.nil_valid?
+
       # Fast path: already-resolved T::Types::Base (e.g. T.nilable(X), unions).
       # Skips coerce_and_check_module_types (identity for Base) and
       # error_message_for_obj (which re-calls valid? internally).
