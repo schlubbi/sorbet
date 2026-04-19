@@ -580,8 +580,19 @@ module T::Private::Methods::CallValidation
 
     # Build return handling
     return_raw_type = method_sig.effective_return_type.is_a?(T::Types::Simple) ? method_sig.effective_return_type.raw_type : nil
+    return_is_ignorable_type =
+      method_sig.effective_return_type.equal?(T::Types::Untyped::Private::INSTANCE) ||
+      method_sig.effective_return_type.equal?(T::Types::Anything::Private::INSTANCE) ||
+      method_sig.effective_return_type.equal?(T::Types::AttachedClassType::Private::INSTANCE) ||
+      method_sig.effective_return_type.equal?(T::Types::SelfType::Private::INSTANCE) ||
+      method_sig.effective_return_type.is_a?(T::Types::TypeParameter) ||
+      method_sig.effective_return_type.is_a?(T::Types::TypeVariable) ||
+      (return_raw_type&.equal?(BasicObject))
     if is_void
       body_code = "#{check_code}\n#{fwd_code}\n::T::Private::Types::Void::VOID"
+    elsif return_is_ignorable_type
+      # T.untyped, T.anything, etc. — valid? always returns true, skip the check
+      body_code = "#{check_code}\n#{fwd_code}"
     elsif return_raw_type
       # Fast path: Simple return type uses is_a? check (same as positional validators)
       body_code = <<~BODY
