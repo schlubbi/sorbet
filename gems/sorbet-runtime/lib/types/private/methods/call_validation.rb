@@ -94,15 +94,18 @@ module T::Private::Methods::CallValidation
     end
   end
 
-  # Checks whether the original method uses blocks (yield, block_given?, super, &blk param).
-  # When false, validators can skip &blk capture+forwarding for ~13ns/call savings.
+  # Checks whether the original method actually uses blocks in its body
+  # (yield, block_given?, super, or accesses the &blk parameter).
+  # When false, validators can skip &blk capture+forwarding for ~7ns/call savings.
+  # Note: Methods that declare &blk but never use it in the body return false —
+  # the iseq analysis detects actual block usage via getblockparam/getblockparamproxy
+  # opcodes, which are emitted whenever the block parameter is accessed.
   # Uses iseq.to_a (structured instruction array) instead of iseq.disasm (string generation)
   # for ~63% faster boot-time detection (~1.2µs vs ~3.2µs per method).
   BLOCK_OPCODES = [:invokeblock, :getblockparamproxy, :getblockparam, :invokesuper].freeze
   private_constant :BLOCK_OPCODES
 
   def self._method_needs_block_forwarding?(original_method)
-    return true if original_method.parameters.any? { |kind, _| kind == :block }
     iseq = RubyVM::InstructionSequence.of(original_method)
     return true unless iseq # C methods may use blocks
     body = iseq.to_a[13]
