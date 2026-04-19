@@ -444,10 +444,14 @@ module T::Private::Methods::CallValidation
     end
 
     # Precompute raw types for Simple type args (for direct is_a? checks)
+    # Also detect SimplePairUnion types for inline dual-is_a? checks
     arg_raw_types = method_sig.arg_types.map { |_, t| t.is_a?(T::Types::Simple) ? t.raw_type : nil }
+    arg_pair_types = method_sig.arg_types.map { |_, t| t.is_a?(T::Private::Types::SimplePairUnion) ? t : nil }
     kw_raw_types = {}
+    kw_pair_types = {}
     method_sig.kwarg_types.each do |name, t|
       kw_raw_types[name] = t.is_a?(T::Types::Simple) ? t.raw_type : nil
+      kw_pair_types[name] = t.is_a?(T::Private::Types::SimplePairUnion) ? t : nil
     end
 
     is_void = method_sig.effective_return_type.is_a?(T::Private::Types::Void)
@@ -462,11 +466,15 @@ module T::Private::Methods::CallValidation
     param_str = param_parts.join(", ")
 
     # Build setup code: extract types to locals for faster YJIT closure access.
-    # _pt0, _pt1, ... for positional types; _kt_name for kwarg types.
+    # _pt0, _pt1, ... for positional Simple types; _kt_name for kwarg Simple types.
+    # _pt0_a, _pt0_b for positional SimplePairUnion types; _kt_name_a, _kt_name_b for kwarg SimplePairUnion types.
     setup_lines = []
     pos_params.each_with_index do |_, i|
       if arg_raw_types[i]
         setup_lines << "_pt#{i} = arg_raw_types[#{i}]"
+      elsif arg_pair_types[i]
+        setup_lines << "_pt#{i}_a = arg_pair_types[#{i}].instance_variable_get(:@raw_a)"
+        setup_lines << "_pt#{i}_b = arg_pair_types[#{i}].instance_variable_get(:@raw_b)"
       else
         setup_lines << "_pto#{i} = method_sig.arg_types[#{i}][1]"
       end
@@ -474,6 +482,9 @@ module T::Private::Methods::CallValidation
     (req_kw_params + opt_kw_params).each do |name|
       if kw_raw_types[name]
         setup_lines << "_kt_#{name} = kw_raw_types[#{name.inspect}]"
+      elsif kw_pair_types[name]
+        setup_lines << "_kt_#{name}_a = kw_pair_types[#{name.inspect}].instance_variable_get(:@raw_a)"
+        setup_lines << "_kt_#{name}_b = kw_pair_types[#{name.inspect}].instance_variable_get(:@raw_b)"
       else
         setup_lines << "_kto_#{name} = method_sig.kwarg_types[#{name.inspect}]"
       end
@@ -484,6 +495,8 @@ module T::Private::Methods::CallValidation
     pos_params.each_with_index do |name, i|
       if arg_raw_types[i]
         check_lines << "unless #{name}.is_a?(_pt#{i})"
+      elsif arg_pair_types[i]
+        check_lines << "unless #{name}.is_a?(_pt#{i}_a) || #{name}.is_a?(_pt#{i}_b)"
       else
         check_lines << "unless _pto#{i}.valid?(#{name})"
       end
@@ -495,12 +508,17 @@ module T::Private::Methods::CallValidation
     (req_kw_params + opt_kw_params).each do |name|
       is_opt = opt_kw_params.include?(name)
       raw = kw_raw_types[name]
+      pair = kw_pair_types[name]
       if is_opt && raw
         check_lines << "unless #{name}.equal?(sentinel) || #{name}.is_a?(_kt_#{name})"
+      elsif is_opt && pair
+        check_lines << "unless #{name}.equal?(sentinel) || #{name}.is_a?(_kt_#{name}_a) || #{name}.is_a?(_kt_#{name}_b)"
       elsif is_opt
         check_lines << "unless #{name}.equal?(sentinel) || _kto_#{name}.valid?(#{name})"
       elsif raw
         check_lines << "unless #{name}.is_a?(_kt_#{name})"
+      elsif pair
+        check_lines << "unless #{name}.is_a?(_kt_#{name}_a) || #{name}.is_a?(_kt_#{name}_b)"
       else
         check_lines << "unless _kto_#{name}.valid?(#{name})"
       end
@@ -601,6 +619,7 @@ module T::Private::Methods::CallValidation
     
     validator = _eval_kwargs_validator(param_str, body_code, KWARGS_NOT_PROVIDED,
                                        method_sig, arg_raw_types, kw_raw_types,
+                                       arg_pair_types: arg_pair_types, kw_pair_types: kw_pair_types,
                                        return_raw_type: return_raw_type, needs_block: needs_block,
                                        setup_code: setup_lines.join("\n"))
 
@@ -1029,7 +1048,7 @@ module T::Private::Methods::CallValidation
 
   # Evaluates the kwargs validator Proc in a clean binding that only captures
   # the runtime-needed variables (sentinel, method_sig, type arrays).
-  def self._eval_kwargs_validator(param_str, body_code, sentinel, method_sig, arg_raw_types, kw_raw_types, return_raw_type: nil, needs_block: true, setup_code: nil) # rubocop:disable Metrics/ParameterLists
+  def self._eval_kwargs_validator(param_str, body_code, sentinel, method_sig, arg_raw_types, kw_raw_types, arg_pair_types: nil, kw_pair_types: nil, return_raw_type: nil, needs_block: true, setup_code: nil) # rubocop:disable Metrics/ParameterLists
     _rt = return_raw_type
     if needs_block
       eval(<<~RUBY) # rubocop:disable Security/Eval
