@@ -122,10 +122,8 @@ module T::Private::Methods::CallValidation
         # Install the original method under a private alias so validators
         # can forward via direct method call instead of bind_call.
         alias_name = :"__sorbet_orig_#{method_sig.method_name}"
-        mod.module_exec do
-          private
-          define_method(alias_name, original_method)
-        end
+        mod.send(:define_method, alias_name, original_method)
+        mod.send(:private, alias_name)
 
         if simple_method
           create_validator_method_fast_alias(mod, alias_name, method_sig, original_visibility, original_method: original_method)
