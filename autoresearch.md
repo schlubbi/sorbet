@@ -1,53 +1,99 @@
 # Autoresearch: sorbet-runtime sig validation CPU optimization
 
-## Goal
-Reduce wall-clock time of sorbet-runtime's sig validation hot path. This is the code that runs on every sig-annotated method call in production Ruby applications.
+## Objective
+Reduce wall-clock time of sorbet-runtime's sig validation hot path. This code runs
+on every sig-annotated method call in production Ruby applications — millions of
+validations per request in large Rails monoliths. Even single-digit-ns savings
+per call compound to measurable p99 improvements.
 
-## Initial Profile Analysis
+## Metric
+- Primary: wall_time_us (us) — better = lower
+- Guardrails (auto-discard if regress > 5%):
+  - total_objects
+  - gc_time_us
+  - major_gc_count
+  - minor_gc_count
+  - retained_memsize
+  - rss_bytes
+- Diagnostics (logged, not gated): setup_us, iter_us, heap_live_slots, yjit_deopts, yjit_invalidation_count
 
-### Baseline (Ruby 4.0.1, arm64-darwin)
-- **50K iterations × 23 calls/iter = 1.15M sig validations**
-- **wall_time_us: ~188,000** (~3.76µs per iteration, ~163ns per call)
-- **total_objects: 300,001** (6 objects/iter, from kwargs path)
-- **Allocations**: kwargs `arg_plus_kwargs` allocates 3 objects/call (splat Array + Hash extraction)
+## Bench
+See `autoresearch.sh`. It runs `gems/sorbet-runtime/bench/bench_sig_validation.rb`
+which exercises 23 sig-validated calls per iteration across:
+- Simple type params (fast path: direct `is_a?`)
+- Nilable types (SimplePairUnion: two `is_a?` checks)
+- Kwargs (slow path: `*args` splat + `each_args_value_type`)
+- Multi-arg positional (fast path, generated)
+- Block params
+- T.let / T.must
 
-### Hot Paths by Cost
-1. **Fast path (simple types)**: `is_a?` check + `bind_call` — very tight, ~100ns/call
-2. **Nilable types**: `SimplePairUnion#valid?` — two `is_a?` checks, ~140ns/call
-3. **Kwargs (slow path)**: `*args` splat + `each_args_value_type` — ~770ns/call, 3 allocs
-4. **T.let**: type coercion + `valid?` check — ~115ns for simple, ~470ns for nilable
-5. **T.must**: nil check — ~20ns (already very fast)
-6. **Block params**: block-pass overhead — ~125-450ns depending on block type
+50K iterations × 23 calls = 1.15M sig validations per rep.
 
-### Allocation Breakdown
-- `arg_plus_kwargs` (kwargs): 3 objects/call × 2 calls × 50K = 300K objects
-  - `*args` splat creates an Array
-  - kwargs hash gets separated out
-  - Possibly an additional intermediate
-- All other paths: ~0 allocations (already well-optimized)
+## Guardrail checks
+See `autoresearch.checks.sh`. Validates correctness by confirming type errors still raise.
 
-## Optimization Ideas (ranked by expected impact)
+## Key Code Paths
+- `call_validation.rb` — slow path: `validate_call`, `validate_call_skip_block_type`
+- `call_validation_2_7.rb` — auto-generated fast/medium/procedure validators (0-4 args)
+- `signature.rb` — `each_args_value_type` iterates args+kwargs for slow path
+- `_methods.rb` — `_on_method_added`, lazy sig execution via `run_sig_block_for_key`
+- `simple.rb` — `T::Types::Simple#valid?` is just `obj.is_a?(@raw_type)`
+- `simple_pair_union.rb` — `SimplePairUnion#valid?` for T.nilable: two `is_a?` checks
+- `casts.rb` — `T.let`/`T.cast` go through `coerce_and_check_module_types` every call
+- `decl_builder.rb` — DeclBuilder constructs sig declarations (boot-time cost)
 
-### High Impact
-1. **Generate specialized kwargs validators** — like the fast path does for positional args, generate code that takes kwargs directly instead of going through `*args` splat + `each_args_value_type`. This would eliminate 3 allocations per kwargs call and skip the iterator overhead.
+## Architecture Notes
+Validators are tiered by specificity (from fastest to slowest):
+1. **fast** — all args are Simple types, fixed arity 0-4, Simple return type → uses `is_a?` directly
+2. **skip_return_fast** — same as fast but return type is untyped/anything/self → skips return check
+3. **procedure_fast** — fast args + void return
+4. **medium** — fixed arity 0-4, non-Simple arg types (unions, etc.) → uses `type.valid?` 
+5. **skip_return_medium / procedure_medium** — medium variants
+6. **slow** / **slow_skip_block_type** — anything with kwargs, rest, keyrest, or arity ≥ 5
 
-2. **Optimize `T.let` for nilable types** — `T.let(nil, T.nilable(Integer))` is ~4x slower than `T.let(1, Integer)`. The slowness comes from `T::Utils.coerce` reconstructing the Union type. Could cache or specialize.
+All fast/medium variants are auto-generated in `call_validation_2_7.rb` via
+`bazel test //gems/sorbet-runtime:update_call_validation`.
 
-3. **Optimize `validate_call` for common kwargs patterns** — The slow path `validate_call` could be specialized for methods with only required kwargs (no rest, no optional).
+## Rules
+1. Bench script edits require a separate "bench-fix" experiment.
+2. Every candidate is reviewed by the rubber-duck keep-gate.
+3. Guardrail regression > threshold → auto-discard.
+4. Workers do not commit. The orchestrator merges or destroys worktrees.
+5. All wins get appended to "What's Been Tried" with a commit link.
+6. Generated files in `call_validation_2_7.rb` must be regenerated via bazel, not hand-edited.
 
-### Medium Impact
-4. **Reduce `bind_call` overhead** — The fast validators use `original_method.bind_call(self, ...)`. If we could avoid the bind entirely (e.g., store a callable directly), we'd save per-call overhead.
+## What's Been Tried
 
-5. **Specialize `SimplePairUnion#valid?` for nilable** — When one of the pair is NilClass, we know `nil?` is faster than `is_a?(NilClass)`.
+### ✅ Kwargs specialization — **-33.2% wall_time** (run 8, keep)
+Generated named-kwarg validator Procs for methods with keyword arguments
+(no rest/keyrest/bind, ≤2 optional kwargs). Eliminates the `*args` Array
+allocation that the generic slow-path wrapper creates on every call, plus
+removes `validate_call_skip_block_type` method call, `each_args_value_type`
+iteration, bind check, and return-type-is-void check from the hot path.
+- wall_time_us: 205,281 → 137,069 (-33.2%)
+- total_objects: 300,001 → 100,001 (-66.7%)
+- minor_gc_count: 33 → 2 (-93.9%)
+- per-method memory: identical (22.24 slots/method)
 
-6. **Batch type checks for multi-arg methods** — Instead of checking args one at a time with individual `is_a?` calls, generate a single combined check.
+### ✅ Alias-based kwargs forwarding — **-10.3% wall_time** (run 9, keep)
+Replaced `UnboundMethod#bind_call` with a private `alias_method` alias for
+kwargs forwarding. `bind_call` with keyword arguments allocates a Hash per call
+in Ruby; a direct method call via an alias (`__sorbet_orig_<name>`) is zero-alloc.
+- wall_time_us: ~145,000 → 130,080 (-10.3%)
+- total_objects: 100,001 → 1 (-99.999%)
+- Cumulative from baseline: 205,281 → 130,080 (-36.6%)
 
-### Lower Impact
-7. **Use `instance_of?` instead of `is_a?` where safe** — For `Integer`, `String`, etc. where subclassing is rare, `instance_of?` is faster.
+### ❌ Batch 1 discards — adding branches to hot methods (runs 2-5, 7)
+ALL approaches that added conditional branches to YJIT-hot methods regressed:
+- Cache T.let coercion in Hash: +5.1%
+- Nilable SimplePairUnion: +5.8%
+- Short-circuit kwargs check: +4.5%
+- instance_of? for leaf types: +12.5%
 
-8. **Optimize `T.must` for non-nil fast path** — Already very fast at 20ns, but could potentially be inlined better.
+**Key learning**: In YJIT-hot Ruby, branch prediction miss + guard overhead > theoretical savings.
 
-## Files in Scope
+## Ideas
+See `autoresearch.ideas.md`.
 - `gems/sorbet-runtime/lib/types/private/methods/call_validation.rb` — main validation logic
 - `gems/sorbet-runtime/lib/types/private/methods/call_validation_2_7.rb` — generated fast-path validators  
 - `gems/sorbet-runtime/lib/types/private/methods/signature.rb` — `each_args_value_type`
