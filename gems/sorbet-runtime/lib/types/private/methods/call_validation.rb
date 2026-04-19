@@ -71,6 +71,17 @@ module T::Private::Methods::CallValidation
     end
   end
 
+  def self._is_nilable_type?(type)
+    type.is_a?(T::Types::Union) && type.is_a?(T::Private::Types::SimplePairUnion) &&
+      type.types.length == 2 && type.types.any? { |t| t.is_a?(T::Types::Simple) && t.raw_type == NilClass }
+  end
+
+  def self._all_args_are_simple_or_nilable?(arg_types)
+    arg_types.all? do |_name, type|
+      type.is_a?(T::Types::Simple) || _is_nilable_type?(type)
+    end
+  end
+
   def self.create_validator_method(mod, original_method, method_sig, original_visibility)
     has_fixed_arity = method_sig.kwarg_types.empty? && !method_sig.has_rest && !method_sig.has_keyrest &&
       original_method.parameters.all? { |(kind, _name)| kind == :req || kind == :block }
@@ -78,6 +89,7 @@ module T::Private::Methods::CallValidation
     ok_for_fast_path = has_fixed_arity && can_skip_block_type && !method_sig.bind && method_sig.arg_types.length < 5 && is_allowed_to_have_fast_path
 
     all_args_are_simple = ok_for_fast_path && method_sig.arg_types.all? { |_name, type| type.is_a?(T::Types::Simple) }
+    all_args_are_simple_or_nilable = ok_for_fast_path && _all_args_are_simple_or_nilable?(method_sig.arg_types)
     simple_method = all_args_are_simple && method_sig.effective_return_type.is_a?(T::Types::Simple)
     simple_procedure = all_args_are_simple && method_sig.effective_return_type.is_a?(T::Private::Types::Void)
 
@@ -92,6 +104,7 @@ module T::Private::Methods::CallValidation
       (method_sig.effective_return_type.is_a?(T::Types::Simple) && method_sig.effective_return_type.raw_type.equal?(BasicObject))
 
     returns_anything_method = all_args_are_simple && return_is_ignorable
+    returns_anything_nilable = all_args_are_simple_or_nilable && return_is_ignorable
 
     T::Configuration.without_ruby_warnings do
       T::Private::DeclState.current.without_on_method_added do
@@ -109,6 +122,12 @@ module T::Private::Methods::CallValidation
           create_validator_method_skip_return_fast_alias(mod, alias_name, method_sig, original_visibility)
         elsif simple_procedure
           create_validator_procedure_fast_alias(mod, alias_name, method_sig, original_visibility)
+        elsif all_args_are_simple_or_nilable && method_sig.effective_return_type.is_a?(T::Private::Types::Void)
+          create_validator_procedure_nilable_fast_alias(mod, alias_name, method_sig, original_visibility)
+        elsif all_args_are_simple_or_nilable && return_is_ignorable
+          create_validator_method_skip_return_nilable_fast_alias(mod, alias_name, method_sig, original_visibility)
+        elsif all_args_are_simple_or_nilable
+          create_validator_method_nilable_fast_alias(mod, alias_name, method_sig, original_visibility)
         elsif ok_for_fast_path && method_sig.effective_return_type.is_a?(T::Private::Types::Void)
           create_validator_procedure_medium_alias(mod, alias_name, method_sig, original_visibility)
         elsif ok_for_fast_path && return_is_ignorable
@@ -265,7 +284,7 @@ module T::Private::Methods::CallValidation
   # Generic eval-based validator factory for fast/medium validators with alias forwarding.
   # Uses eval to interpolate alias_name as a literal method call (direct dispatch, not send).
   # kind: :method (check return), :procedure (void), :skip_return (no return check)
-  # type_kind: :fast (is_a? with raw_type), :medium (.valid? with type object)
+  # type_kind: :fast (is_a? with raw_type), :medium (.valid? with type object), :nilable_fast (nil? || is_a? for nilable types)
   def self._create_alias_validator(mod, alias_name, method_sig, original_visibility, kind, type_kind) # rubocop:disable Metrics/ParameterLists
     arg_types = method_sig.arg_types
     arity = arg_types.length
@@ -285,6 +304,26 @@ module T::Private::Methods::CallValidation
         check_lines << "unless #{name}.is_a?(arg_raw_types[#{i}])"
         check_lines << "  CallValidation.report_error(method_sig, method_sig.arg_types[#{i}][1].error_message_for_obj(#{name}), 'Parameter', method_sig.arg_types[#{i}][0], arg_raw_types[#{i}], #{name}, caller_offset: -1)"
         check_lines << "end"
+      end
+    elsif type_kind == :nilable_fast
+      # For nilable_fast: generate nil? || is_a?(OtherType) checks
+      arg_types_list = arg_types.map { |_, t| t }
+      arg_names.each_with_index do |name, i|
+        type_obj = arg_types_list[i]
+        if CallValidation._is_nilable_type?(type_obj)
+          # For T.nilable(X), generate: unless arg.nil? || arg.is_a?(X)
+          # Extract the non-NilClass type
+          other_type = type_obj.types.find { |t| t.raw_type != NilClass }
+          other_raw_type = other_type.raw_type
+          check_lines << "unless #{name}.nil? || #{name}.is_a?(arg_nilable_types[#{i}])"
+          check_lines << "  CallValidation.report_error(method_sig, method_sig.arg_types[#{i}][1].error_message_for_obj(#{name}), 'Parameter', method_sig.arg_types[#{i}][0], arg_nilable_objs[#{i}], #{name}, caller_offset: -1)"
+          check_lines << "end"
+        else
+          # For Simple types, use regular is_a? check
+          check_lines << "unless #{name}.is_a?(arg_nilable_types[#{i}])"
+          check_lines << "  CallValidation.report_error(method_sig, method_sig.arg_types[#{i}][1].error_message_for_obj(#{name}), 'Parameter', method_sig.arg_types[#{i}][0], arg_nilable_types[#{i}], #{name}, caller_offset: -1)"
+          check_lines << "end"
+        end
       end
     else # :medium
       arg_type_objs = arg_types.map { |_, t| t }
@@ -314,17 +353,31 @@ module T::Private::Methods::CallValidation
       body_code = "#{check_code}\n#{call_expr}"
     end
 
-    validator = _eval_positional_validator(param_str, body_code, method_sig,
-                                           type_kind == :fast ? arg_raw_types : nil,
-                                           type_kind == :medium ? arg_type_objs : nil,
-                                           (type_kind == :fast && kind == :method) ? return_raw_type : nil)
+    if type_kind == :nilable_fast
+      # For nilable_fast, we need to pass both the raw types and type objects
+      arg_nilable_types = arg_types.map do |_, t|
+        if CallValidation._is_nilable_type?(t)
+          t.types.find { |type| type.raw_type != NilClass }.raw_type
+        else
+          t.raw_type
+        end
+      end
+      arg_type_objs = arg_types.map { |_, t| t }
+      validator = _eval_positional_validator(param_str, body_code, method_sig,
+                                             nil, nil, nil, arg_nilable_types, arg_type_objs)
+    else
+      validator = _eval_positional_validator(param_str, body_code, method_sig,
+                                             type_kind == :fast ? arg_raw_types : nil,
+                                             type_kind == :medium ? arg_type_objs : nil,
+                                             (type_kind == :fast && kind == :method) ? return_raw_type : nil)
+    end
 
     T::Private::ClassUtils.def_with_visibility(mod, method_sig.method_name, original_visibility, &validator)
   end
 
   # Evaluates a positional-arg validator Proc in a clean binding.
   # alias_name is interpolated as a literal method name in body_code (direct dispatch).
-  def self._eval_positional_validator(param_str, body_code, method_sig, arg_raw_types, arg_type_objs, return_raw_type) # rubocop:disable Metrics/ParameterLists
+  def self._eval_positional_validator(param_str, body_code, method_sig, arg_raw_types, arg_type_objs, return_raw_type, arg_nilable_types = nil, arg_nilable_objs = nil) # rubocop:disable Metrics/ParameterLists
     eval(<<~RUBY) # rubocop:disable Security/Eval
       Proc.new do |#{param_str}|
         #{body_code}
@@ -356,6 +409,19 @@ module T::Private::Methods::CallValidation
 
   def self.create_validator_method_skip_return_medium_alias(mod, alias_name, method_sig, original_visibility)
     _create_alias_validator(mod, alias_name, method_sig, original_visibility, :skip_return, :medium)
+  end
+
+  # Alias-based nilable_fast validators (mixed simple/nilable types, nil? || is_a? checks)
+  def self.create_validator_method_nilable_fast_alias(mod, alias_name, method_sig, original_visibility)
+    _create_alias_validator(mod, alias_name, method_sig, original_visibility, :method, :nilable_fast)
+  end
+
+  def self.create_validator_procedure_nilable_fast_alias(mod, alias_name, method_sig, original_visibility)
+    _create_alias_validator(mod, alias_name, method_sig, original_visibility, :procedure, :nilable_fast)
+  end
+
+  def self.create_validator_method_skip_return_nilable_fast_alias(mod, alias_name, method_sig, original_visibility)
+    _create_alias_validator(mod, alias_name, method_sig, original_visibility, :skip_return, :nilable_fast)
   end
 
 
