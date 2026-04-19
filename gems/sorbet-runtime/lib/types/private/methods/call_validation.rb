@@ -72,8 +72,7 @@ module T::Private::Methods::CallValidation
   end
 
   def self._is_nilable_type?(type)
-    type.is_a?(T::Types::Union) && type.is_a?(T::Private::Types::SimplePairUnion) &&
-      type.types.length == 2 && type.types.any? { |t| t.is_a?(T::Types::Simple) && t.raw_type == NilClass }
+    type.is_a?(T::Private::Types::SimplePairUnion) && type.nil_valid?
   end
 
   def self._all_args_are_simple_or_nilable?(arg_types)
