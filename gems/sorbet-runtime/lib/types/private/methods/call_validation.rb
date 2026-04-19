@@ -319,12 +319,14 @@ module T::Private::Methods::CallValidation
     use_send = !(alias_str =~ /\A[a-z_][a-zA-Z0-9_]*[!?]?\z/)
 
     # Build type check code
+    # Use local variable names (_t0, _t1, ...) instead of array lookups
+    # for faster closure access in the eval'd Proc (YJIT optimizes locals better).
     check_lines = []
     if type_kind == :fast
       arg_raw_types = arg_types.map { |_, t| t.raw_type }
       arg_names.each_with_index do |name, i|
-        check_lines << "unless #{name}.is_a?(arg_raw_types[#{i}])"
-        check_lines << "  CallValidation.report_error(method_sig, method_sig.arg_types[#{i}][1].error_message_for_obj(#{name}), 'Parameter', method_sig.arg_types[#{i}][0], arg_raw_types[#{i}], #{name}, caller_offset: -1)"
+        check_lines << "unless #{name}.is_a?(_t#{i})"
+        check_lines << "  CallValidation.report_error(method_sig, method_sig.arg_types[#{i}][1].error_message_for_obj(#{name}), 'Parameter', method_sig.arg_types[#{i}][0], _t#{i}, #{name}, caller_offset: -1)"
         check_lines << "end"
       end
     elsif type_kind == :nilable_fast
@@ -337,21 +339,21 @@ module T::Private::Methods::CallValidation
           # Extract the non-NilClass type
           other_type = type_obj.types.find { |t| t.raw_type != NilClass }
           other_raw_type = other_type.raw_type
-          check_lines << "unless #{name}.nil? || #{name}.is_a?(arg_nilable_types[#{i}])"
-          check_lines << "  CallValidation.report_error(method_sig, method_sig.arg_types[#{i}][1].error_message_for_obj(#{name}), 'Parameter', method_sig.arg_types[#{i}][0], arg_nilable_objs[#{i}], #{name}, caller_offset: -1)"
+          check_lines << "unless #{name}.nil? || #{name}.is_a?(_t#{i})"
+          check_lines << "  CallValidation.report_error(method_sig, method_sig.arg_types[#{i}][1].error_message_for_obj(#{name}), 'Parameter', method_sig.arg_types[#{i}][0], _to#{i}, #{name}, caller_offset: -1)"
           check_lines << "end"
         else
           # For Simple types, use regular is_a? check
-          check_lines << "unless #{name}.is_a?(arg_nilable_types[#{i}])"
-          check_lines << "  CallValidation.report_error(method_sig, method_sig.arg_types[#{i}][1].error_message_for_obj(#{name}), 'Parameter', method_sig.arg_types[#{i}][0], arg_nilable_types[#{i}], #{name}, caller_offset: -1)"
+          check_lines << "unless #{name}.is_a?(_t#{i})"
+          check_lines << "  CallValidation.report_error(method_sig, method_sig.arg_types[#{i}][1].error_message_for_obj(#{name}), 'Parameter', method_sig.arg_types[#{i}][0], _t#{i}, #{name}, caller_offset: -1)"
           check_lines << "end"
         end
       end
     else # :medium
       arg_type_objs = arg_types.map { |_, t| t }
       arg_names.each_with_index do |name, i|
-        check_lines << "unless arg_type_objs[#{i}].valid?(#{name})"
-        check_lines << "  CallValidation.report_error(method_sig, arg_type_objs[#{i}].error_message_for_obj(#{name}), 'Parameter', method_sig.arg_types[#{i}][0], arg_type_objs[#{i}], #{name}, caller_offset: -1)"
+        check_lines << "unless _t#{i}.valid?(#{name})"
+        check_lines << "  CallValidation.report_error(method_sig, _t#{i}.error_message_for_obj(#{name}), 'Parameter', method_sig.arg_types[#{i}][0], _t#{i}, #{name}, caller_offset: -1)"
         check_lines << "end"
       end
     end
@@ -369,7 +371,7 @@ module T::Private::Methods::CallValidation
     when :method
       if type_kind == :fast
         return_raw_type = method_sig.effective_return_type.raw_type
-        body_code = "#{check_code}\n__rv = #{call_expr}\nunless __rv.is_a?(return_raw_type)\n  message = method_sig.effective_return_type.error_message_for_obj(__rv)\n  if message\n    CallValidation.report_error(method_sig, message, 'Return value', nil, method_sig.effective_return_type, __rv, caller_offset: -1)\n  end\nend\n__rv"
+        body_code = "#{check_code}\n__rv = #{call_expr}\nunless __rv.is_a?(_rt)\n  message = method_sig.effective_return_type.error_message_for_obj(__rv)\n  if message\n    CallValidation.report_error(method_sig, message, 'Return value', nil, method_sig.effective_return_type, __rv, caller_offset: -1)\n  end\nend\n__rv"
       else
         body_code = "#{check_code}\n__rv = #{call_expr}\nunless method_sig.effective_return_type.valid?(__rv)\n  message = method_sig.effective_return_type.error_message_for_obj(__rv)\n  if message\n    CallValidation.report_error(method_sig, message, 'Return value', nil, method_sig.effective_return_type, __rv, caller_offset: -1)\n  end\nend\n__rv"
       end
@@ -403,7 +405,23 @@ module T::Private::Methods::CallValidation
 
   # Evaluates a positional-arg validator Proc in a clean binding.
   # alias_name is interpolated as a literal method name in body_code (direct dispatch).
+  # Pre-extracts type objects to local variables (_t0, _t1, ..., _rt) for faster
+  # closure access — YJIT optimizes local variable reads better than array indexing.
   def self._eval_positional_validator(param_str, body_code, method_sig, arg_raw_types, arg_type_objs, return_raw_type, arg_nilable_types = nil, arg_nilable_objs = nil) # rubocop:disable Metrics/ParameterLists
+    # Pre-extract to locals for the eval closure. The body_code references
+    # _t0, _t1, ... for type checks, _to0, _to1, ... for error type objects,
+    # and _rt for return type.
+    types = arg_raw_types || arg_type_objs || arg_nilable_types
+    _t0 = types[0] if types && types.length > 0
+    _t1 = types[1] if types && types.length > 1
+    _t2 = types[2] if types && types.length > 2
+    _t3 = types[3] if types && types.length > 3
+    # For nilable error reporting, extract the type objects
+    _to0 = arg_nilable_objs[0] if arg_nilable_objs && arg_nilable_objs.length > 0
+    _to1 = arg_nilable_objs[1] if arg_nilable_objs && arg_nilable_objs.length > 1
+    _to2 = arg_nilable_objs[2] if arg_nilable_objs && arg_nilable_objs.length > 2
+    _to3 = arg_nilable_objs[3] if arg_nilable_objs && arg_nilable_objs.length > 3
+    _rt = return_raw_type
     eval(<<~RUBY) # rubocop:disable Security/Eval
       Proc.new do |#{param_str}|
         #{body_code}
