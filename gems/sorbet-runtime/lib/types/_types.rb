@@ -32,7 +32,7 @@ module T
   end
 
   # Shorthand for T.any(type, NilClass)
-  @nilable_cache = {}
+  @nilable_cache = {}.compare_by_identity
   def self.nilable(type)
     @nilable_cache[type] ||= T::Types::Union::Private::Pool.union_of_types(T::Utils.coerce(type), T::Utils::Nilable::NIL_TYPE)
   end
