@@ -8,6 +8,11 @@ module T::Private
       # Saves 2 method calls vs going through coerce_and_check_module_types.
       return value if type.is_a?(Module) && value.is_a?(type)
 
+      # Fast path: already-resolved T::Types::Base (e.g. T.nilable(X), unions).
+      # Skips coerce_and_check_module_types (identity for Base) and
+      # error_message_for_obj (which re-calls valid? internally).
+      return value if type.is_a?(T::Types::Base) && type.valid?(value)
+
       begin
         coerced_type = T::Utils::Private.coerce_and_check_module_types(type, value, true)
         return value unless coerced_type
