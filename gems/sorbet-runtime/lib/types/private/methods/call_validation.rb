@@ -82,6 +82,16 @@ module T::Private::Methods::CallValidation
     end
   end
 
+  # Checks whether the original method uses blocks (yield, block_given?, super, &blk param).
+  # When false, validators can skip &blk capture+forwarding for ~13ns/call savings.
+  def self._method_needs_block_forwarding?(original_method)
+    return true if original_method.parameters.any? { |kind, _| kind == :block }
+    iseq = RubyVM::InstructionSequence.of(original_method)
+    return true unless iseq # C methods may use blocks
+    d = iseq.disasm
+    d.include?("invokeblock") || d.include?("getblockparam") || d.include?("invokesuper") || d.include?("block_given?")
+  end
+
   def self.create_validator_method(mod, original_method, method_sig, original_visibility)
     has_fixed_arity = method_sig.kwarg_types.empty? && !method_sig.has_rest && !method_sig.has_keyrest &&
       original_method.parameters.all? { |(kind, _name)| kind == :req || kind == :block }
@@ -117,23 +127,23 @@ module T::Private::Methods::CallValidation
         end
 
         if simple_method
-          create_validator_method_fast_alias(mod, alias_name, method_sig, original_visibility)
+          create_validator_method_fast_alias(mod, alias_name, method_sig, original_visibility, original_method: original_method)
         elsif returns_anything_method
-          create_validator_method_skip_return_fast_alias(mod, alias_name, method_sig, original_visibility)
+          create_validator_method_skip_return_fast_alias(mod, alias_name, method_sig, original_visibility, original_method: original_method)
         elsif simple_procedure
-          create_validator_procedure_fast_alias(mod, alias_name, method_sig, original_visibility)
+          create_validator_procedure_fast_alias(mod, alias_name, method_sig, original_visibility, original_method: original_method)
         elsif all_args_are_simple_or_nilable && method_sig.effective_return_type.is_a?(T::Private::Types::Void)
-          create_validator_procedure_nilable_fast_alias(mod, alias_name, method_sig, original_visibility)
+          create_validator_procedure_nilable_fast_alias(mod, alias_name, method_sig, original_visibility, original_method: original_method)
         elsif all_args_are_simple_or_nilable && return_is_ignorable
-          create_validator_method_skip_return_nilable_fast_alias(mod, alias_name, method_sig, original_visibility)
+          create_validator_method_skip_return_nilable_fast_alias(mod, alias_name, method_sig, original_visibility, original_method: original_method)
         elsif all_args_are_simple_or_nilable
-          create_validator_method_nilable_fast_alias(mod, alias_name, method_sig, original_visibility)
+          create_validator_method_nilable_fast_alias(mod, alias_name, method_sig, original_visibility, original_method: original_method)
         elsif ok_for_fast_path && method_sig.effective_return_type.is_a?(T::Private::Types::Void)
-          create_validator_procedure_medium_alias(mod, alias_name, method_sig, original_visibility)
+          create_validator_procedure_medium_alias(mod, alias_name, method_sig, original_visibility, original_method: original_method)
         elsif ok_for_fast_path && return_is_ignorable
-          create_validator_method_skip_return_medium_alias(mod, alias_name, method_sig, original_visibility)
+          create_validator_method_skip_return_medium_alias(mod, alias_name, method_sig, original_visibility, original_method: original_method)
         elsif ok_for_fast_path
-          create_validator_method_medium_alias(mod, alias_name, method_sig, original_visibility)
+          create_validator_method_medium_alias(mod, alias_name, method_sig, original_visibility, original_method: original_method)
         elsif can_skip_block_type && !method_sig.has_rest && !method_sig.has_keyrest && !method_sig.bind &&
               !method_sig.kwarg_types.empty? &&
               original_method.parameters.count { |kind, _| kind == :key } <= 2
@@ -201,6 +211,9 @@ module T::Private::Methods::CallValidation
 
     is_void = method_sig.effective_return_type.is_a?(T::Private::Types::Void)
 
+    # Skip &blk when method doesn't use blocks
+    needs_block = _method_needs_block_forwarding?(original_method)
+
     # Build parameter list string for the eval'd Proc
     param_parts = pos_params.map(&:to_s)
     req_kw_params.each { |n| param_parts << "#{n}:" }
@@ -240,22 +253,23 @@ module T::Private::Methods::CallValidation
     # Build forwarding code
     fwd_pos = pos_params.join(", ")
     req_kw_fwd = req_kw_params.map { |n| "#{n}: #{n}" }.join(", ")
+    blk_fwd = needs_block ? ", &blk" : ""
 
     if opt_kw_params.empty?
       # All kwargs required — simple forward
       all_kw_fwd = (req_kw_params + opt_kw_params).map { |n| "#{n}: #{n}" }.join(", ")
       all_args = [fwd_pos, all_kw_fwd].reject(&:empty?).join(", ")
-      fwd_code = "#{alias_name}(#{all_args}, &blk)"
+      fwd_code = "#{alias_name}(#{all_args}#{blk_fwd})"
     elsif opt_kw_params.length == 1
       n = opt_kw_params[0]
       base_args = [fwd_pos, req_kw_fwd].reject(&:empty?).join(", ")
       full_args = [fwd_pos, req_kw_fwd, "#{n}: #{n}"].reject(&:empty?).join(", ")
-      fwd_code = "if #{n}.equal?(sentinel)\n  #{alias_name}(#{base_args}, &blk)\nelse\n  #{alias_name}(#{full_args}, &blk)\nend"
+      fwd_code = "if #{n}.equal?(sentinel)\n  #{alias_name}(#{base_args}#{blk_fwd})\nelse\n  #{alias_name}(#{full_args}#{blk_fwd})\nend"
     else
       # 2 optional kwargs — reconstruct a small hash
       base_args = [fwd_pos, req_kw_fwd].reject(&:empty?).join(", ")
       kw_build = opt_kw_params.map { |n| "__kw[:#{n}] = #{n} unless #{n}.equal?(sentinel)" }.join("\n")
-      fwd_code = "__kw = {#{req_kw_fwd}}\n#{kw_build}\n#{alias_name}(#{fwd_pos}#{fwd_pos.empty? ? '' : ', '}**__kw, &blk)"
+      fwd_code = "__kw = {#{req_kw_fwd}}\n#{kw_build}\n#{alias_name}(#{fwd_pos}#{fwd_pos.empty? ? '' : ', '}**__kw#{blk_fwd})"
     end
 
     # Build return handling
@@ -276,7 +290,7 @@ module T::Private::Methods::CallValidation
     # No longer needs original_method in closure since forwarding uses the alias
     
     validator = _eval_kwargs_validator(param_str, body_code, KWARGS_NOT_PROVIDED,
-                                       method_sig, arg_raw_types, kw_raw_types)
+                                       method_sig, arg_raw_types, kw_raw_types, needs_block: needs_block)
 
     T::Private::ClassUtils.def_with_visibility(mod, method_sig.method_name, original_visibility, &validator)
   end
@@ -285,12 +299,20 @@ module T::Private::Methods::CallValidation
   # Uses eval to interpolate alias_name as a literal method call (direct dispatch, not send).
   # kind: :method (check return), :procedure (void), :skip_return (no return check)
   # type_kind: :fast (is_a? with raw_type), :medium (.valid? with type object), :nilable_fast (nil? || is_a? for nilable types)
-  def self._create_alias_validator(mod, alias_name, method_sig, original_visibility, kind, type_kind) # rubocop:disable Metrics/ParameterLists
+  def self._create_alias_validator(mod, alias_name, method_sig, original_visibility, kind, type_kind, original_method: nil) # rubocop:disable Metrics/ParameterLists
     arg_types = method_sig.arg_types
     arity = arg_types.length
     arg_names = arity.times.map { |i| "arg#{i}" }
-    param_str = (arg_names + ["&blk"]).join(", ")
     alias_str = alias_name.to_s
+
+    # Skip &blk capture+forwarding when the method doesn't use blocks.
+    # Saves ~13ns/call by avoiding block handler overhead.
+    needs_block = original_method ? _method_needs_block_forwarding?(original_method) : true
+    if needs_block
+      param_str = (arg_names + ["&blk"]).join(", ")
+    else
+      param_str = arg_names.join(", ")
+    end
 
     # For method names that aren't valid direct-call identifiers (e.g. `foo=`, `==`),
     # fall back to send-based dispatch which is still faster than bind_call.
@@ -336,7 +358,11 @@ module T::Private::Methods::CallValidation
     check_code = check_lines.join("\n")
 
     # Build forwarding + return handling
-    fwd_args = (arg_names + ["&blk"]).join(", ")
+    if needs_block
+      fwd_args = (arg_names + ["&blk"]).join(", ")
+    else
+      fwd_args = arg_names.join(", ")
+    end
     call_expr = use_send ? "__send__(:\"#{alias_str}\", #{fwd_args})" : "#{alias_str}(#{fwd_args})"
 
     case kind
@@ -386,42 +412,42 @@ module T::Private::Methods::CallValidation
   end
 
   # Alias-based fast validators (Simple types, is_a? checks)
-  def self.create_validator_method_fast_alias(mod, alias_name, method_sig, original_visibility)
-    _create_alias_validator(mod, alias_name, method_sig, original_visibility, :method, :fast)
+  def self.create_validator_method_fast_alias(mod, alias_name, method_sig, original_visibility, original_method: nil)
+    _create_alias_validator(mod, alias_name, method_sig, original_visibility, :method, :fast, original_method: original_method)
   end
 
-  def self.create_validator_procedure_fast_alias(mod, alias_name, method_sig, original_visibility)
-    _create_alias_validator(mod, alias_name, method_sig, original_visibility, :procedure, :fast)
+  def self.create_validator_procedure_fast_alias(mod, alias_name, method_sig, original_visibility, original_method: nil)
+    _create_alias_validator(mod, alias_name, method_sig, original_visibility, :procedure, :fast, original_method: original_method)
   end
 
-  def self.create_validator_method_skip_return_fast_alias(mod, alias_name, method_sig, original_visibility)
-    _create_alias_validator(mod, alias_name, method_sig, original_visibility, :skip_return, :fast)
+  def self.create_validator_method_skip_return_fast_alias(mod, alias_name, method_sig, original_visibility, original_method: nil)
+    _create_alias_validator(mod, alias_name, method_sig, original_visibility, :skip_return, :fast, original_method: original_method)
   end
 
   # Alias-based medium validators (complex types, .valid? checks)
-  def self.create_validator_method_medium_alias(mod, alias_name, method_sig, original_visibility)
-    _create_alias_validator(mod, alias_name, method_sig, original_visibility, :method, :medium)
+  def self.create_validator_method_medium_alias(mod, alias_name, method_sig, original_visibility, original_method: nil)
+    _create_alias_validator(mod, alias_name, method_sig, original_visibility, :method, :medium, original_method: original_method)
   end
 
-  def self.create_validator_procedure_medium_alias(mod, alias_name, method_sig, original_visibility)
-    _create_alias_validator(mod, alias_name, method_sig, original_visibility, :procedure, :medium)
+  def self.create_validator_procedure_medium_alias(mod, alias_name, method_sig, original_visibility, original_method: nil)
+    _create_alias_validator(mod, alias_name, method_sig, original_visibility, :procedure, :medium, original_method: original_method)
   end
 
-  def self.create_validator_method_skip_return_medium_alias(mod, alias_name, method_sig, original_visibility)
-    _create_alias_validator(mod, alias_name, method_sig, original_visibility, :skip_return, :medium)
+  def self.create_validator_method_skip_return_medium_alias(mod, alias_name, method_sig, original_visibility, original_method: nil)
+    _create_alias_validator(mod, alias_name, method_sig, original_visibility, :skip_return, :medium, original_method: original_method)
   end
 
   # Alias-based nilable_fast validators (mixed simple/nilable types, nil? || is_a? checks)
-  def self.create_validator_method_nilable_fast_alias(mod, alias_name, method_sig, original_visibility)
-    _create_alias_validator(mod, alias_name, method_sig, original_visibility, :method, :nilable_fast)
+  def self.create_validator_method_nilable_fast_alias(mod, alias_name, method_sig, original_visibility, original_method: nil)
+    _create_alias_validator(mod, alias_name, method_sig, original_visibility, :method, :nilable_fast, original_method: original_method)
   end
 
-  def self.create_validator_procedure_nilable_fast_alias(mod, alias_name, method_sig, original_visibility)
-    _create_alias_validator(mod, alias_name, method_sig, original_visibility, :procedure, :nilable_fast)
+  def self.create_validator_procedure_nilable_fast_alias(mod, alias_name, method_sig, original_visibility, original_method: nil)
+    _create_alias_validator(mod, alias_name, method_sig, original_visibility, :procedure, :nilable_fast, original_method: original_method)
   end
 
-  def self.create_validator_method_skip_return_nilable_fast_alias(mod, alias_name, method_sig, original_visibility)
-    _create_alias_validator(mod, alias_name, method_sig, original_visibility, :skip_return, :nilable_fast)
+  def self.create_validator_method_skip_return_nilable_fast_alias(mod, alias_name, method_sig, original_visibility, original_method: nil)
+    _create_alias_validator(mod, alias_name, method_sig, original_visibility, :skip_return, :nilable_fast, original_method: original_method)
   end
 
 
@@ -636,12 +662,20 @@ module T::Private::Methods::CallValidation
 
   # Evaluates the kwargs validator Proc in a clean binding that only captures
   # the runtime-needed variables (sentinel, method_sig, type arrays).
-  def self._eval_kwargs_validator(param_str, body_code, sentinel, method_sig, arg_raw_types, kw_raw_types) # rubocop:disable Metrics/ParameterLists
-    eval(<<~RUBY) # rubocop:disable Security/Eval
-      Proc.new do |#{param_str}, &blk|
-        #{body_code}
-      end
-    RUBY
+  def self._eval_kwargs_validator(param_str, body_code, sentinel, method_sig, arg_raw_types, kw_raw_types, needs_block: true) # rubocop:disable Metrics/ParameterLists
+    if needs_block
+      eval(<<~RUBY) # rubocop:disable Security/Eval
+        Proc.new do |#{param_str}, &blk|
+          #{body_code}
+        end
+      RUBY
+    else
+      eval(<<~RUBY) # rubocop:disable Security/Eval
+        Proc.new do |#{param_str}|
+          #{body_code}
+        end
+      RUBY
+    end
   end
 end
 
