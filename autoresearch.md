@@ -155,6 +155,92 @@ Explored 7 approaches in Casts.cast and T.let:
    must name parameters for type checking.
 7. **`instance_of?` for leaf types**: Already known regression from run 4 (+12.5%).
 
-**Conclusion**: At 65K µs (-68% from baseline), we're near the YJIT performance floor
-for runtime type checking in Ruby. Remaining per-call time is dominated by fundamental
-Ruby method dispatch overhead (15-20ns per frame) and `is_a?` checks (5ns each).
+### Run 23 (keep): Module === type for monomorphic YJIT dispatch
+Replaced `type.is_a?(Module)` with `Module === type` (and same for T::Types::Base)
+in Casts.cast. Keeps receiver monomorphic, eliminating YJIT megamorphic fallback.
+YJIT megamorphic: 220,504 → 510 (-99.8%). Within bench noise but architecturally correct.
+
+### Run 24 (keep): compare_by_identity for T.nilable cache
+Changed `@nilable_cache = {}` to `{}.compare_by_identity` — avoids hash/eql? dispatch
+for Module keys. Micro-bench: 53ns → 25ns per lookup (-53%). 1-character change.
+
+### Run 25 (keep): nil fast path in Casts.cast
+For `T.let(nil, T.nilable(Integer))`, added `value.nil? && SimplePairUnion === type
+&& type.nil_valid?` fast path before the Base fast path. Skips `valid?` dispatch
+entirely for nil values. Per-call: 121ns → 90ns (-25.6%). Zero cost for non-nil values
+(`nil?` returns false in ~1ns).
+
+### Run 26 (keep): kwargs fast return type check
+Kwargs validators with non-void Simple return types now use `is_a?` guard before
+`error_message_for_obj`, matching positional validators. Production win for non-void
+kwargs methods (bench kwargs is void, so no bench impact).
+
+### Additional experiments explored and discarded (runs not numbered):
+- **Constant hoisting**: YJIT caches constant paths well. 4-level path 0.4ns overhead. Not worth it.
+- **Frozen eval strings**: eval doesn't inherit frozen_string_literal, but no string literals in happy path.
+- **Slow-path eval**: define_method vs module_eval("def ...") identical in YJIT Ruby 4.0 (~38ns each).
+- **Frozen string audit**: All 86 files have frozen_string_literal: true.
+- **Setup-time eager**: Setup is 12µs per sig, 0.4% of bench. Not worth it.
+- **DeclBuilder alloc**: Setup-time only (1637 objects per sig). Doesn't affect per-call.
+- **Lazy error messages**: Error path only, doesn't affect happy path bench.
+- **Return-check-skip**: No medium-path validators in bench.
+- **Batched is_a? checks**: Within noise (1-2%), breaks error reporting.
+- **Closure-free def**: define_method Proc and module_eval def equivalent in YJIT 4.0.
+- **prepend + super**: 40% SLOWER than alias + explicit forward (MRO walk overhead).
+- **T.must nil? check**: Truthiness check 9% FASTER than nil? for integers (most common case).
+
+## Final Results
+
+| Run | Change | wall_time_us | Δ from prev | Δ cumulative |
+|-----|--------|-------------|-------------|--------------|
+| Baseline | — | 205,281 | — | — |
+| Run 8 | kwargs specialization | 137,069 | -33.2% | -33.2% |
+| Run 9 | alias kwargs | 130,080 | -5.1% | -36.6% |
+| Run 11 | alias all validators | 103,188 | -20.7% | -49.7% |
+| Run 12 | nilable fast | 96,757 | -9.6% | -52.9% |
+| Run 16 | skip &blk | 86,102 | -11.0% | -58.1% |
+| Run 17 | local var extraction | 83,103 | -3.5% | -59.5% |
+| Run 18 | T.let Module inline | 79,168 | -4.7% | -61.4% |
+| Run 20 | Base fast path | 76,355 | -3.6% | -62.8% |
+| Run 21 | T.nilable cache | 65,311 | -14.5% | -68.2% |
+| Run 23-26 | YJIT + micro + nil | ~65,500 | ~0% | -68.1% |
+
+**Summary: 205,281 → ~65,500 µs (-68.1%), 300,001 → 1 total_objects (-99.999%)**
+
+The remaining ~65µs/rep is dominated by fundamental Ruby method dispatch overhead
+(~15-20ns per frame × 21 calls × 50K iterations) and `is_a?` type checks (~5ns each).
+Kwargs calls are 2.6× more expensive than positional (139ns vs 53ns) due to Ruby's
+keyword argument parsing overhead, which cannot be optimized at the application level.
+
+## Key Learnings
+
+1. **YJIT branch penalty**: Adding conditional branches to hot Proc methods is almost
+   always a loss. Decisions must happen at SETUP TIME (eval time), not call time.
+2. **Exception: regular methods called from scattered code**: Casts.cast successfully
+   uses branches because YJIT branch prediction works for diverse call sites.
+3. **Exception to the exception: T.let is too small for branches**. Even one extra
+   `is_a?` check makes T.let too large for YJIT inlining.
+4. **eval-based code generation wins**: Generating specialized validator Procs via eval
+   with pre-extracted local variables is the optimal approach in YJIT Ruby 4.0.
+5. **alias_method > bind_call**: Direct alias calls are 1.9× faster than bind_call,
+   and avoid Hash allocation for kwargs.
+6. **Module === type > type.is_a?(Module)**: Keeps receiver monomorphic in YJIT.
+7. **compare_by_identity**: 53% faster Hash lookup for Module keys.
+8. **T.nilable caching**: 79% per-call savings by caching union construction.
+
+## Ideas
+See `autoresearch.ideas.md`.
+- `gems/sorbet-runtime/lib/types/private/methods/call_validation.rb` — main validation logic
+- `gems/sorbet-runtime/lib/types/private/methods/call_validation_2_7.rb` — generated fast-path validators  
+- `gems/sorbet-runtime/lib/types/private/methods/signature.rb` — `each_args_value_type`
+- `gems/sorbet-runtime/lib/types/types/simple.rb` — Simple type
+- `gems/sorbet-runtime/lib/types/types/union.rb` — Union type
+- `gems/sorbet-runtime/lib/types/private/types/simple_pair_union.rb` — SimplePairUnion
+- `gems/sorbet-runtime/lib/types/_types.rb` — T.let, T.must, etc.
+
+## Constraints
+- All existing tests must pass (`rake test`)
+- No new gem dependencies
+- Must maintain backwards compatibility with the public API
+- Generated code in `call_validation_2_7.rb` is auto-generated — edit the generator or `call_validation.rb`
+- Type checking correctness must be preserved (wrong types must still raise)
