@@ -686,6 +686,7 @@ module T::Private::Methods::CallValidation
     end
     call_expr = use_send ? "__send__(:\"#{alias_str}\", #{fwd_args})" : "#{alias_str}(#{fwd_args})"
 
+    return_raw_type = nil
     case kind
     when :method
       if type_kind == :fast
@@ -695,6 +696,11 @@ module T::Private::Methods::CallValidation
         # Inline pair union return check for both medium and nilable_fast paths:
         # direct is_a? vs dispatching valid? (saves method dispatch + ivar loads)
         body_code = "#{check_code}\n__rv = #{call_expr}\nunless __rv.is_a?(_rt_a) || __rv.is_a?(_rt_b)\n  message = method_sig.effective_return_type.error_message_for_obj(__rv)\n  if message\n    CallValidation.report_error(method_sig, message, 'Return value', nil, method_sig.effective_return_type, __rv, caller_offset: -1)\n  end\nend\n__rv"
+      elsif method_sig.effective_return_type.is_a?(T::Types::Simple)
+        # Inline Simple return type as is_a? for medium/nilable_fast paths
+        # (saves method dispatch vs .valid? call)
+        return_raw_type = method_sig.effective_return_type.raw_type
+        body_code = "#{check_code}\n__rv = #{call_expr}\nunless __rv.is_a?(_rt)\n  message = method_sig.effective_return_type.error_message_for_obj(__rv)\n  if message\n    CallValidation.report_error(method_sig, message, 'Return value', nil, method_sig.effective_return_type, __rv, caller_offset: -1)\n  end\nend\n__rv"
       else
         body_code = "#{check_code}\n__rv = #{call_expr}\nunless method_sig.effective_return_type.valid?(__rv)\n  message = method_sig.effective_return_type.error_message_for_obj(__rv)\n  if message\n    CallValidation.report_error(method_sig, message, 'Return value', nil, method_sig.effective_return_type, __rv, caller_offset: -1)\n  end\nend\n__rv"
       end
@@ -715,12 +721,12 @@ module T::Private::Methods::CallValidation
       end
       arg_type_objs = arg_types.map { |_, t| t }
       validator = _eval_positional_validator(param_str, body_code, method_sig,
-                                             nil, nil, nil, arg_nilable_types, arg_type_objs)
+                                             nil, nil, return_raw_type, arg_nilable_types, arg_type_objs)
     else
       validator = _eval_positional_validator(param_str, body_code, method_sig,
                                              type_kind == :fast ? arg_raw_types : nil,
                                              type_kind == :medium ? arg_type_objs : nil,
-                                             (type_kind == :fast && kind == :method) ? return_raw_type : nil)
+                                             return_raw_type)
     end
 
     T::Private::ClassUtils.def_with_visibility(mod, method_sig.method_name, original_visibility, &validator)
