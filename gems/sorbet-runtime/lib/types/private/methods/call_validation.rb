@@ -144,10 +144,10 @@ module T::Private::Methods::CallValidation
         elsif ok_for_fast_path
           create_validator_method_medium_alias(mod, alias_name, method_sig, original_visibility, original_method: original_method)
         elsif can_skip_block_type && !method_sig.has_rest && !method_sig.has_keyrest && !method_sig.bind &&
-              !method_sig.kwarg_types.empty? &&
-              original_method.parameters.count { |kind, _| kind == :key } <= 2
+              !method_sig.kwarg_types.empty?
           # Specialized kwargs validator: names kwargs directly to avoid *args Array allocation.
-          # Limited to methods without rest/keyrest/bind and with ≤2 optional kwargs.
+          # For ≤2 optional kwargs, uses branch expansion (no Hash allocation at all).
+          # For 3+ optional kwargs, uses fast path when all provided, Hash fallback otherwise.
           create_validator_kwargs_skip_block_type(mod, original_method, method_sig, original_visibility, alias_name)
         elsif can_skip_block_type && method_sig.has_rest && !method_sig.has_keyrest && !method_sig.bind &&
               method_sig.kwarg_types.empty? &&
@@ -561,10 +561,21 @@ module T::Private::Methods::CallValidation
         end
       FWD
     else
-      # 3+ optional kwargs — reconstruct a small hash
+      # 3+ optional kwargs — fast path for all-provided case, fallback to Hash
+      all_kw_fwd = (req_kw_params + opt_kw_params).map { |n| "#{n}: #{n}" }.join(", ")
+      all_args = [fwd_pos, all_kw_fwd].reject(&:empty?).join(", ")
+      all_provided_check = opt_kw_params.map { |n| "!#{n}.equal?(sentinel)" }.join(" && ")
       base_args = [fwd_pos, req_kw_fwd].reject(&:empty?).join(", ")
       kw_build = opt_kw_params.map { |n| "__kw[:#{n}] = #{n} unless #{n}.equal?(sentinel)" }.join("\n")
-      fwd_code = "__kw = {#{req_kw_fwd}}\n#{kw_build}\n#{alias_name}(#{fwd_pos}#{fwd_pos.empty? ? '' : ', '}**__kw#{blk_fwd})"
+      fwd_code = <<~FWD.chomp
+        if #{all_provided_check}
+          #{alias_name}(#{all_args}#{blk_fwd})
+        else
+          __kw = {#{req_kw_fwd}}
+          #{kw_build}
+          #{alias_name}(#{fwd_pos}#{fwd_pos.empty? ? '' : ', '}**__kw#{blk_fwd})
+        end
+      FWD
     end
 
     # Build return handling
