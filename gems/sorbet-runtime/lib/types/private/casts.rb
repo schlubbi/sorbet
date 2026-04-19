@@ -5,13 +5,15 @@ module T::Private
   module Casts
     def self.cast(value, type, cast_method)
       # Fast path: plain Module type (Integer, String, etc.) where value matches.
-      # Saves 2 method calls vs going through coerce_and_check_module_types.
-      return value if type.is_a?(Module) && value.is_a?(type)
+      # Using `Module === type` instead of `type.is_a?(Module)` keeps the receiver
+      # monomorphic (always Module), avoiding YJIT megamorphic fallbacks when
+      # this call site alternates between Class and T::Types::Base receivers.
+      return value if Module === type && value.is_a?(type)
 
       # Fast path: already-resolved T::Types::Base (e.g. T.nilable(X), unions).
       # Skips coerce_and_check_module_types (identity for Base) and
       # error_message_for_obj (which re-calls valid? internally).
-      return value if type.is_a?(T::Types::Base) && type.valid?(value)
+      return value if T::Types::Base === type && type.valid?(value)
 
       begin
         coerced_type = T::Utils::Private.coerce_and_check_module_types(type, value, true)
