@@ -524,8 +524,28 @@ module T::Private::Methods::CallValidation
       base_args = [fwd_pos, req_kw_fwd].reject(&:empty?).join(", ")
       full_args = [fwd_pos, req_kw_fwd, "#{n}: #{n}"].reject(&:empty?).join(", ")
       fwd_code = "if #{n}.equal?(sentinel)\n  #{alias_name}(#{base_args}#{blk_fwd})\nelse\n  #{alias_name}(#{full_args}#{blk_fwd})\nend"
+    elsif opt_kw_params.length == 2
+      # 2 optional kwargs — 4-branch expansion avoids Hash allocation
+      a, b = opt_kw_params
+      base = [fwd_pos, req_kw_fwd].reject(&:empty?).join(", ")
+      with_a = [fwd_pos, req_kw_fwd, "#{a}: #{a}"].reject(&:empty?).join(", ")
+      with_b = [fwd_pos, req_kw_fwd, "#{b}: #{b}"].reject(&:empty?).join(", ")
+      with_both = [fwd_pos, req_kw_fwd, "#{a}: #{a}", "#{b}: #{b}"].reject(&:empty?).join(", ")
+      fwd_code = <<~FWD.chomp
+        if #{a}.equal?(sentinel)
+          if #{b}.equal?(sentinel)
+            #{alias_name}(#{base}#{blk_fwd})
+          else
+            #{alias_name}(#{with_b}#{blk_fwd})
+          end
+        elsif #{b}.equal?(sentinel)
+          #{alias_name}(#{with_a}#{blk_fwd})
+        else
+          #{alias_name}(#{with_both}#{blk_fwd})
+        end
+      FWD
     else
-      # 2 optional kwargs — reconstruct a small hash
+      # 3+ optional kwargs — reconstruct a small hash
       base_args = [fwd_pos, req_kw_fwd].reject(&:empty?).join(", ")
       kw_build = opt_kw_params.map { |n| "__kw[:#{n}] = #{n} unless #{n}.equal?(sentinel)" }.join("\n")
       fwd_code = "__kw = {#{req_kw_fwd}}\n#{kw_build}\n#{alias_name}(#{fwd_pos}#{fwd_pos.empty? ? '' : ', '}**__kw#{blk_fwd})"
