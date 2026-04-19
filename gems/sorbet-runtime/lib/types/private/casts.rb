@@ -4,6 +4,10 @@
 module T::Private
   module Casts
     def self.cast(value, type, cast_method)
+      # Fast path: plain Module type (Integer, String, etc.) where value matches.
+      # Saves 2 method calls vs going through coerce_and_check_module_types.
+      return value if type.is_a?(Module) && value.is_a?(type)
+
       begin
         coerced_type = T::Utils::Private.coerce_and_check_module_types(type, value, true)
         return value unless coerced_type
