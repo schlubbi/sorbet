@@ -84,12 +84,14 @@ module T::Private::Methods::CallValidation
 
   # Checks whether the original method uses blocks (yield, block_given?, super, &blk param).
   # When false, validators can skip &blk capture+forwarding for ~13ns/call savings.
+  BLOCK_OPCODES_RE = /invokeblock|getblockparam|invokesuper|block_given\?/
+  private_constant :BLOCK_OPCODES_RE
+
   def self._method_needs_block_forwarding?(original_method)
     return true if original_method.parameters.any? { |kind, _| kind == :block }
     iseq = RubyVM::InstructionSequence.of(original_method)
     return true unless iseq # C methods may use blocks
-    d = iseq.disasm
-    d.include?("invokeblock") || d.include?("getblockparam") || d.include?("invokesuper") || d.include?("block_given?")
+    iseq.disasm.match?(BLOCK_OPCODES_RE)
   end
 
   def self.create_validator_method(mod, original_method, method_sig, original_visibility)
