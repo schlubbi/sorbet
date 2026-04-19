@@ -177,6 +177,12 @@ module T::Private::Methods::CallValidation
           # Specialized rest-args validator: names positional args directly,
           # only iterates the rest splat. Avoids each_args_value_type overhead.
           create_validator_rest_args_skip_block_type(mod, method_sig, original_visibility, alias_name)
+        elsif can_skip_block_type && !method_sig.has_rest && !method_sig.has_keyrest && !method_sig.bind &&
+              method_sig.kwarg_types.empty? && !has_fixed_arity
+          # Specialized optional-positional-arg validator: names each arg directly
+          # with sentinel defaults for optional params. Avoids *args Array allocation
+          # that the slow path requires (~2x faster dispatch).
+          create_validator_optional_positional_skip_block_type(mod, original_method, method_sig, original_visibility, alias_name)
         elsif can_skip_block_type
           # The Ruby VM already validates that any block passed to a method
           # must be either `nil` or a `Proc` object, so there's no need to also
@@ -188,6 +194,144 @@ module T::Private::Methods::CallValidation
       end
       mod.send(original_visibility, method_sig.method_name)
     end
+  end
+
+  # Specialized validator for methods with optional positional args (no kwargs/rest/keyrest).
+  # Uses sentinel defaults instead of *args splat to avoid Array allocation (~2x faster).
+  # Generates branch-expanded forwarding from max arity down to min arity.
+  def self.create_validator_optional_positional_skip_block_type(mod, original_method, method_sig, original_visibility, alias_name)
+    sentinel = KWARGS_NOT_PROVIDED
+    req_count = method_sig.req_arg_count
+    arg_types = method_sig.arg_types
+    total_count = arg_types.length
+    alias_str = alias_name.to_s
+
+    needs_block = _method_needs_block_forwarding?(original_method)
+    use_send = !(alias_str =~ /\A[a-z_][a-zA-Z0-9_]*[!?]?\z/)
+    blk_fwd = needs_block ? ", &blk" : ""
+
+    # Build parameter string: arg0, arg1, arg2=sentinel, ...[, &blk]
+    param_parts = []
+    total_count.times do |i|
+      param_parts << (i < req_count ? "arg#{i}" : "arg#{i}=sentinel")
+    end
+    param_parts << "&blk" if needs_block
+    param_str = param_parts.join(", ")
+
+    # Precompute type info and build setup code
+    setup_lines = []
+    arg_raw_types = []
+    arg_type_objs = []
+
+    arg_types.each_with_index do |(_, type), i|
+      if type.is_a?(T::Types::Simple)
+        arg_raw_types << type.raw_type
+        arg_type_objs << type
+        setup_lines << "_pt#{i} = arg_raw_types[#{i}]"
+      elsif type.is_a?(T::Private::Types::SimplePairUnion)
+        arg_raw_types << nil
+        arg_type_objs << type
+        setup_lines << "_pto#{i} = arg_type_objs[#{i}]"
+        setup_lines << "_pt#{i}_a = _pto#{i}.instance_variable_get(:@raw_a)"
+        setup_lines << "_pt#{i}_b = _pto#{i}.instance_variable_get(:@raw_b)"
+      elsif _is_nilable_type?(type)
+        other_type = type.types.find { |t| t.raw_type != NilClass }
+        arg_raw_types << other_type.raw_type
+        arg_type_objs << type
+        setup_lines << "_pt#{i} = arg_raw_types[#{i}]"
+        setup_lines << "_pto#{i} = arg_type_objs[#{i}]"
+      else
+        arg_raw_types << nil
+        arg_type_objs << type
+        setup_lines << "_pto#{i} = arg_type_objs[#{i}]"
+      end
+    end
+
+    # Build type check code for each arg
+    check_lines = []
+    arg_types.each_with_index do |(name, type), i|
+      if type.is_a?(T::Types::Simple)
+        check = "unless arg#{i}.is_a?(_pt#{i})\n  CallValidation.report_error(method_sig, method_sig.arg_types[#{i}][1].error_message_for_obj(arg#{i}), 'Parameter', #{name.inspect}, method_sig.arg_types[#{i}][1], arg#{i}, caller_offset: -1)\nend"
+      elsif type.is_a?(T::Private::Types::SimplePairUnion)
+        pair_expr = _pair_check_expr("arg#{i}", "_pt#{i}_a", "_pt#{i}_b", type)
+        check = "unless #{pair_expr}\n  CallValidation.report_error(method_sig, _pto#{i}.error_message_for_obj(arg#{i}), 'Parameter', #{name.inspect}, _pto#{i}, arg#{i}, caller_offset: -1)\nend"
+      elsif _is_nilable_type?(type)
+        check = "unless arg#{i}.nil? || arg#{i}.is_a?(_pt#{i})\n  CallValidation.report_error(method_sig, _pto#{i}.error_message_for_obj(arg#{i}), 'Parameter', #{name.inspect}, _pto#{i}, arg#{i}, caller_offset: -1)\nend"
+      else
+        check = "unless _pto#{i}.valid?(arg#{i})\n  message = _pto#{i}.error_message_for_obj(arg#{i})\n  if message\n    CallValidation.report_error(method_sig, message, 'Parameter', #{name.inspect}, _pto#{i}, arg#{i}, caller_offset: -1)\n  end\nend"
+      end
+
+      if i < req_count
+        check_lines << check
+      else
+        check_lines << "unless arg#{i}.equal?(sentinel)\n#{check.gsub(/^/, '  ')}\nend"
+      end
+    end
+    check_code = check_lines.join("\n")
+
+    # Build forwarding code: branch from max arity down to min
+    # Since positional args are ordered, if argN is sentinel, argN+1..argM are too
+    fwd_branches = []
+    total_count.downto(req_count + 1) do |arity|
+      args = (0...arity).map { |i| "arg#{i}" }.join(", ")
+      call = use_send ? "__send__(:\"#{alias_str}\", #{args}#{blk_fwd})" : "#{alias_str}(#{args}#{blk_fwd})"
+      fwd_branches << [arity - 1, call] # index of the last arg to check
+    end
+    min_args = (0...req_count).map { |i| "arg#{i}" }.join(", ")
+    min_call = if use_send
+      "__send__(:\"#{alias_str}\"#{min_args.empty? ? '' : ', '}#{min_args}#{blk_fwd})"
+    else
+      "#{alias_str}(#{min_args}#{blk_fwd})"
+    end
+
+    if fwd_branches.empty?
+      fwd_code = min_call
+    elsif fwd_branches.length == 1
+      fwd_code = "if !arg#{fwd_branches[0][0]}.equal?(sentinel)\n  #{fwd_branches[0][1]}\nelse\n  #{min_call}\nend"
+    else
+      lines = ["if !arg#{fwd_branches[0][0]}.equal?(sentinel)", "  #{fwd_branches[0][1]}"]
+      fwd_branches[1..].each { |idx, call| lines << "elsif !arg#{idx}.equal?(sentinel)" << "  #{call}" }
+      lines << "else" << "  #{min_call}" << "end"
+      fwd_code = lines.join("\n")
+    end
+
+    # Build return handling (same pattern as kwargs validator)
+    is_void = method_sig.effective_return_type.is_a?(T::Private::Types::Void)
+    return_raw_type = method_sig.effective_return_type.is_a?(T::Types::Simple) ? method_sig.effective_return_type.raw_type : nil
+    return_is_ignorable_type =
+      method_sig.effective_return_type.equal?(T::Types::Untyped::Private::INSTANCE) ||
+      method_sig.effective_return_type.equal?(T::Types::Anything::Private::INSTANCE) ||
+      method_sig.effective_return_type.equal?(T::Types::AttachedClassType::Private::INSTANCE) ||
+      method_sig.effective_return_type.equal?(T::Types::SelfType::Private::INSTANCE) ||
+      method_sig.effective_return_type.is_a?(T::Types::TypeParameter) ||
+      method_sig.effective_return_type.is_a?(T::Types::TypeVariable) ||
+      (return_raw_type&.equal?(BasicObject))
+
+    if is_void
+      body_code = "#{check_code}\n#{fwd_code}\n::T::Private::Types::Void::VOID"
+    elsif return_is_ignorable_type
+      body_code = "#{check_code}\n#{fwd_code}"
+    elsif return_raw_type
+      setup_lines << "_rt = return_raw_type"
+      body_code = "#{check_code}\n__rv = #{fwd_code}\nunless __rv.is_a?(_rt)\n  message = method_sig.effective_return_type.error_message_for_obj(__rv)\n  if message\n    CallValidation.report_error(method_sig, message, 'Return value', nil, method_sig.effective_return_type, __rv, caller_offset: -1)\n  end\nend\n__rv"
+    elsif method_sig.effective_return_type.is_a?(T::Private::Types::SimplePairUnion)
+      setup_lines << "_rt_a = method_sig.effective_return_type.instance_variable_get(:@raw_a)"
+      setup_lines << "_rt_b = method_sig.effective_return_type.instance_variable_get(:@raw_b)"
+      ret_check = _pair_check_expr("__rv", "_rt_a", "_rt_b", method_sig.effective_return_type)
+      body_code = "#{check_code}\n__rv = #{fwd_code}\nunless #{ret_check}\n  message = method_sig.effective_return_type.error_message_for_obj(__rv)\n  if message\n    CallValidation.report_error(method_sig, message, 'Return value', nil, method_sig.effective_return_type, __rv, caller_offset: -1)\n  end\nend\n__rv"
+    else
+      body_code = "#{check_code}\n__rv = #{fwd_code}\nunless method_sig.effective_return_type.valid?(__rv)\n  message = method_sig.effective_return_type.error_message_for_obj(__rv)\n  if message\n    CallValidation.report_error(method_sig, message, 'Return value', nil, method_sig.effective_return_type, __rv, caller_offset: -1)\n  end\nend\n__rv"
+    end
+
+    setup_code = setup_lines.join("\n")
+    validator = eval(<<~RUBY) # rubocop:disable Security/Eval
+      #{setup_code}
+      Proc.new do |#{param_str}|
+        #{body_code}
+      end
+    RUBY
+
+    T::Private::ClassUtils.def_with_visibility(mod, method_sig.method_name, original_visibility, &validator)
   end
 
   def self.create_validator_slow_skip_block_type(mod, original_method, method_sig, original_visibility, alias_name = nil)
