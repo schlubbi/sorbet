@@ -273,8 +273,22 @@ module T::Private::Methods::CallValidation
     end
 
     # Build return handling
+    return_raw_type = method_sig.effective_return_type.is_a?(T::Types::Simple) ? method_sig.effective_return_type.raw_type : nil
     if is_void
       body_code = "#{check_code}\n#{fwd_code}\n::T::Private::Types::Void::VOID"
+    elsif return_raw_type
+      # Fast path: Simple return type uses is_a? check (same as positional validators)
+      body_code = <<~BODY
+        #{check_code}
+        __rv = #{fwd_code}
+        unless __rv.is_a?(_rt)
+          message = method_sig.effective_return_type.error_message_for_obj(__rv)
+          if message
+            CallValidation.report_error(method_sig, message, 'Return value', nil, method_sig.effective_return_type, __rv, caller_offset: -1)
+          end
+        end
+        __rv
+      BODY
     else
       body_code = <<~BODY
         #{check_code}
@@ -290,7 +304,8 @@ module T::Private::Methods::CallValidation
     # No longer needs original_method in closure since forwarding uses the alias
     
     validator = _eval_kwargs_validator(param_str, body_code, KWARGS_NOT_PROVIDED,
-                                       method_sig, arg_raw_types, kw_raw_types, needs_block: needs_block)
+                                       method_sig, arg_raw_types, kw_raw_types,
+                                       return_raw_type: return_raw_type, needs_block: needs_block)
 
     T::Private::ClassUtils.def_with_visibility(mod, method_sig.method_name, original_visibility, &validator)
   end
@@ -680,7 +695,8 @@ module T::Private::Methods::CallValidation
 
   # Evaluates the kwargs validator Proc in a clean binding that only captures
   # the runtime-needed variables (sentinel, method_sig, type arrays).
-  def self._eval_kwargs_validator(param_str, body_code, sentinel, method_sig, arg_raw_types, kw_raw_types, needs_block: true) # rubocop:disable Metrics/ParameterLists
+  def self._eval_kwargs_validator(param_str, body_code, sentinel, method_sig, arg_raw_types, kw_raw_types, return_raw_type: nil, needs_block: true) # rubocop:disable Metrics/ParameterLists
+    _rt = return_raw_type
     if needs_block
       eval(<<~RUBY) # rubocop:disable Security/Eval
         Proc.new do |#{param_str}, &blk|
