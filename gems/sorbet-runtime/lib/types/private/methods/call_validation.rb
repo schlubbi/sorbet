@@ -152,23 +152,262 @@ module T::Private::Methods::CallValidation
           # Specialized kwargs validator: names kwargs directly to avoid *args Array allocation.
           # Limited to methods without rest/keyrest/bind and with ≤2 optional kwargs.
           create_validator_kwargs_skip_block_type(mod, original_method, method_sig, original_visibility, alias_name)
+        elsif can_skip_block_type && method_sig.has_rest && !method_sig.has_keyrest && !method_sig.bind &&
+              method_sig.kwarg_types.empty? &&
+              method_sig.req_arg_count == method_sig.arg_types.length &&
+              _all_args_are_simple_or_nilable?(method_sig.arg_types) &&
+              (method_sig.rest_type.is_a?(T::Types::Simple) || _is_nilable_type?(method_sig.rest_type))
+          # Specialized rest-args validator: names positional args directly,
+          # only iterates the rest splat. Avoids each_args_value_type overhead.
+          create_validator_rest_args_skip_block_type(mod, method_sig, original_visibility, alias_name)
         elsif can_skip_block_type
           # The Ruby VM already validates that any block passed to a method
           # must be either `nil` or a `Proc` object, so there's no need to also
           # have sorbet-runtime check that.
-          create_validator_slow_skip_block_type(mod, original_method, method_sig, original_visibility)
+          create_validator_slow_skip_block_type(mod, original_method, method_sig, original_visibility, alias_name)
         else
-          create_validator_slow(mod, original_method, method_sig, original_visibility)
+          create_validator_slow(mod, original_method, method_sig, original_visibility, alias_name)
         end
       end
       mod.send(original_visibility, method_sig.method_name)
     end
   end
 
-  def self.create_validator_slow_skip_block_type(mod, original_method, method_sig, original_visibility)
-    T::Private::ClassUtils.def_with_visibility(mod, method_sig.method_name, original_visibility) do |*args, &blk|
-      CallValidation.validate_call_skip_block_type(self, original_method, method_sig, args, blk)
+  def self.create_validator_slow_skip_block_type(mod, original_method, method_sig, original_visibility, alias_name = nil)
+    if alias_name
+      _create_slow_alias_validator(mod, method_sig, original_visibility, alias_name, check_block: false)
+    else
+      T::Private::ClassUtils.def_with_visibility(mod, method_sig.method_name, original_visibility) do |*args, &blk|
+        CallValidation.validate_call_skip_block_type(self, original_method, method_sig, args, blk)
+      end
     end
+  end
+
+  # Slow-path validator that uses alias forwarding instead of bind_call.
+  # Eliminates UnboundMethod#bind_call overhead while keeping the generic
+  # each_args_value_type iteration for rest/keyrest/complex signatures.
+  def self._create_slow_alias_validator(mod, method_sig, original_visibility, alias_name, check_block:)
+    mod.module_exec do
+      private
+      define_method(alias_name, method_sig.method)
+    end
+
+    _method_sig = method_sig
+    _return_type = method_sig.effective_return_type
+    _is_void = _return_type.is_a?(T::Private::Types::Void)
+
+    # Build the validator body with the alias call baked in as a literal
+    body_lines = +""
+
+    if check_block
+      body_lines << <<~'RUBY'
+        if blk
+          message = _method_sig.block_type.error_message_for_obj(blk)
+          if message
+            T::Private::Methods::CallValidation.report_error(
+              _method_sig, message, 'Block parameter', 'blk',
+              _method_sig.block_type, blk
+            )
+          end
+        end
+      RUBY
+    end
+
+    body_lines << <<~'RUBY'
+      _method_sig.each_args_value_type(args) do |name, arg, type|
+        message = type.error_message_for_obj(arg)
+        if message
+          T::Private::Methods::CallValidation.report_error(
+            _method_sig, message, 'Parameter', name, type, arg,
+            caller_offset: 2
+          )
+        end
+      end
+    RUBY
+
+    # Use literal alias name for direct dispatch (avoids __send__ overhead)
+    body_lines << "__rv = #{alias_name}(*args, &blk)\n"
+
+    if _is_void
+      body_lines << "T::Private::Types::Void::VOID\n"
+    else
+      body_lines << <<~'RUBY'
+        message = _return_type.error_message_for_obj(__rv)
+        if message
+          T::Private::Methods::CallValidation.report_error(
+            _method_sig, message, 'Return value', nil,
+            _return_type, __rv,
+          )
+        end
+        __rv
+      RUBY
+    end
+
+    validator = eval(<<~RUBY) # rubocop:disable Security/Eval
+      Proc.new do |*args, &blk|
+        #{body_lines}
+      end
+    RUBY
+
+    mod.module_exec do
+      define_method(method_sig.method_name, validator)
+    end
+    mod.send(original_visibility, method_sig.method_name)
+  end
+
+  # Generates a specialized validator for methods with rest args (*args).
+  # Names positional args directly for is_a? checks, only iterates the rest
+  # splat. Much faster than the generic slow path for rest-arg methods.
+  def self.create_validator_rest_args_skip_block_type(mod, method_sig, original_visibility, alias_name)
+    arg_types = method_sig.arg_types  # [[:name, type], ...]
+    rest_type = method_sig.rest_type
+    return_type = method_sig.effective_return_type
+    is_void = return_type.is_a?(T::Private::Types::Void)
+    skip_return = return_type.equal?(T::Types::Untyped::Private::INSTANCE) ||
+                  return_type.equal?(T::Types::Anything::Private::INSTANCE) ||
+                  return_type.equal?(T::Types::AttachedClassType::Private::INSTANCE) ||
+                  return_type.equal?(T::Types::SelfType::Private::INSTANCE) ||
+                  return_type.is_a?(T::Types::TypeParameter) ||
+                  return_type.is_a?(T::Types::TypeVariable) ||
+                  (return_type.is_a?(T::Types::Simple) && return_type.raw_type.equal?(BasicObject))
+
+    # Build positional arg names and their type check expressions
+    _types = arg_types.map { |_name, type| type }
+    _rest_type = rest_type
+    _method_sig = method_sig
+    _return_type = return_type
+
+    setup_lines = +""
+    check_lines = +""
+
+    # Extract positional type locals
+    arg_types.each_index do |i|
+      setup_lines << "_t#{i} = _types[#{i}]\n"
+    end
+    setup_lines << "_rest_t = _rest_type\n"
+
+    # Build positional arg parameter names
+    pos_params = arg_types.each_index.map { |i| "arg#{i}" }
+    param_str = (pos_params + ["*_rest"]).join(", ")
+
+    # Generate positional arg checks
+    arg_types.each_with_index do |(name, type), i|
+      if type.is_a?(T::Types::Simple)
+        check_lines << <<~RUBY
+          unless arg#{i}.is_a?(_t#{i}.raw_type)
+            T::Private::Methods::CallValidation.report_error(
+              _method_sig, _t#{i}.error_message_for_obj(arg#{i}),
+              'Parameter', :#{name}, _t#{i}, arg#{i}, caller_offset: 2)
+          end
+        RUBY
+      elsif _is_nilable_type?(type)
+        raw = type.is_a?(T::Private::Types::SimplePairUnion) ? type.raw_type : nil
+        if raw
+          check_lines << <<~RUBY
+            unless arg#{i}.nil? || arg#{i}.is_a?(_t#{i}.raw_type)
+              T::Private::Methods::CallValidation.report_error(
+                _method_sig, _t#{i}.error_message_for_obj(arg#{i}),
+                'Parameter', :#{name}, _t#{i}, arg#{i}, caller_offset: 2)
+            end
+          RUBY
+        else
+          check_lines << <<~RUBY
+            unless _t#{i}.valid?(arg#{i})
+              T::Private::Methods::CallValidation.report_error(
+                _method_sig, _t#{i}.error_message_for_obj(arg#{i}),
+                'Parameter', :#{name}, _t#{i}, arg#{i}, caller_offset: 2)
+            end
+          RUBY
+        end
+      else
+        check_lines << <<~RUBY
+          unless _t#{i}.valid?(arg#{i})
+            T::Private::Methods::CallValidation.report_error(
+              _method_sig, _t#{i}.error_message_for_obj(arg#{i}),
+              'Parameter', :#{name}, _t#{i}, arg#{i}, caller_offset: 2)
+          end
+        RUBY
+      end
+    end
+
+    # Generate rest arg check
+    rest_name = method_sig.rest_name
+    if rest_type.is_a?(T::Types::Simple)
+      check_lines << <<~RUBY
+        _rest.each do |_r|
+          unless _r.is_a?(_rest_t.raw_type)
+            T::Private::Methods::CallValidation.report_error(
+              _method_sig, _rest_t.error_message_for_obj(_r),
+              'Parameter', :#{rest_name}, _rest_t, _r, caller_offset: 2)
+          end
+        end
+      RUBY
+    elsif _is_nilable_type?(rest_type)
+      raw = rest_type.is_a?(T::Private::Types::SimplePairUnion) ? rest_type.raw_type : nil
+      if raw
+        check_lines << <<~RUBY
+          _rest.each do |_r|
+            unless _r.nil? || _r.is_a?(_rest_t.raw_type)
+              T::Private::Methods::CallValidation.report_error(
+                _method_sig, _rest_t.error_message_for_obj(_r),
+                'Parameter', :#{rest_name}, _rest_t, _r, caller_offset: 2)
+            end
+          end
+        RUBY
+      else
+        check_lines << <<~RUBY
+          _rest.each do |_r|
+            unless _rest_t.valid?(_r)
+              T::Private::Methods::CallValidation.report_error(
+                _method_sig, _rest_t.error_message_for_obj(_r),
+                'Parameter', :#{rest_name}, _rest_t, _r, caller_offset: 2)
+            end
+          end
+        RUBY
+      end
+    else
+      check_lines << <<~RUBY
+        _rest.each do |_r|
+          unless _rest_t.valid?(_r)
+            T::Private::Methods::CallValidation.report_error(
+              _method_sig, _rest_t.error_message_for_obj(_r),
+              'Parameter', :#{rest_name}, _rest_t, _r, caller_offset: 2)
+          end
+        end
+      RUBY
+    end
+
+    # Forward call
+    fwd_args = (pos_params + ["*_rest"]).join(", ")
+    check_lines << "__rv = #{alias_name}(#{fwd_args})\n"
+
+    # Return type check
+    if is_void
+      check_lines << "T::Private::Types::Void::VOID\n"
+    elsif skip_return
+      check_lines << "__rv\n"
+    else
+      check_lines << <<~RUBY
+        unless _return_type.valid?(__rv)
+          T::Private::Methods::CallValidation.report_error(
+            _method_sig, _return_type.error_message_for_obj(__rv),
+            'Return value', nil, _return_type, __rv)
+        end
+        __rv
+      RUBY
+    end
+
+    validator = eval(<<~RUBY) # rubocop:disable Security/Eval
+      #{setup_lines}
+      Proc.new do |#{param_str}|
+        #{check_lines}
+      end
+    RUBY
+
+    mod.module_exec do
+      define_method(method_sig.method_name, validator)
+    end
+    mod.send(original_visibility, method_sig.method_name)
   end
 
   # Generates a specialized kwargs validator that names kwargs directly,
@@ -563,9 +802,13 @@ module T::Private::Methods::CallValidation
     end
   end
 
-  def self.create_validator_slow(mod, original_method, method_sig, original_visibility)
-    T::Private::ClassUtils.def_with_visibility(mod, method_sig.method_name, original_visibility) do |*args, &blk|
-      CallValidation.validate_call(self, original_method, method_sig, args, blk)
+  def self.create_validator_slow(mod, original_method, method_sig, original_visibility, alias_name = nil)
+    if alias_name && !method_sig.bind
+      _create_slow_alias_validator(mod, method_sig, original_visibility, alias_name, check_block: true)
+    else
+      T::Private::ClassUtils.def_with_visibility(mod, method_sig.method_name, original_visibility) do |*args, &blk|
+        CallValidation.validate_call(self, original_method, method_sig, args, blk)
+      end
     end
   end
 
