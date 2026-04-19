@@ -5,6 +5,10 @@ module T::Private::Methods::CallValidation
   CallValidation = T::Private::Methods::CallValidation
   Modes = T::Private::Methods::Modes
 
+  # Sentinel for detecting unprovided optional kwargs in specialized validators.
+  # Using a frozen Object ensures identity comparison via .equal? is reliable.
+  KWARGS_NOT_PROVIDED = Object.new.freeze
+
   # Wraps a method with a layer of validation for the given type signature.
   # This wrapper is meant to be fast, and is applied by a previous wrapper,
   # which was placed by `_on_method_added`.
@@ -103,6 +107,12 @@ module T::Private::Methods::CallValidation
           create_validator_method_skip_return_medium(mod, original_method, method_sig, original_visibility)
         elsif ok_for_fast_path
           create_validator_method_medium(mod, original_method, method_sig, original_visibility)
+        elsif can_skip_block_type && !method_sig.has_rest && !method_sig.has_keyrest && !method_sig.bind &&
+              !method_sig.kwarg_types.empty? &&
+              original_method.parameters.count { |kind, _| kind == :key } <= 2
+          # Specialized kwargs validator: names kwargs directly to avoid *args Array allocation.
+          # Limited to methods without rest/keyrest/bind and with ≤2 optional kwargs.
+          create_validator_kwargs_skip_block_type(mod, original_method, method_sig, original_visibility)
         elsif can_skip_block_type
           # The Ruby VM already validates that any block passed to a method
           # must be either `nil` or a `Proc` object, so there's no need to also
@@ -120,6 +130,125 @@ module T::Private::Methods::CallValidation
     T::Private::ClassUtils.def_with_visibility(mod, method_sig.method_name, original_visibility) do |*args, &blk|
       CallValidation.validate_call_skip_block_type(self, original_method, method_sig, args, blk)
     end
+  end
+
+  # Generates a specialized kwargs validator that names kwargs directly,
+  # eliminating the *args Array allocation from the generic slow path.
+  # This is only used for methods with kwargs, no rest/keyrest/bind,
+  # skippable block type, and ≤2 optional kwargs.
+  def self.create_validator_kwargs_skip_block_type(mod, original_method, method_sig, original_visibility)
+    sentinel = KWARGS_NOT_PROVIDED
+    params = original_method.parameters
+
+    # Classify parameters
+    pos_params = []
+    req_kw_params = []
+    opt_kw_params = []
+    params.each do |kind, name|
+      case kind
+      when :req then pos_params << name
+      when :keyreq then req_kw_params << name
+      when :key then opt_kw_params << name
+      end
+    end
+
+    # Precompute raw types for Simple type args (for direct is_a? checks)
+    arg_raw_types = method_sig.arg_types.map { |_, t| t.is_a?(T::Types::Simple) ? t.raw_type : nil }
+    kw_raw_types = {}
+    method_sig.kwarg_types.each do |name, t|
+      kw_raw_types[name] = t.is_a?(T::Types::Simple) ? t.raw_type : nil
+    end
+
+    is_void = method_sig.effective_return_type.is_a?(T::Private::Types::Void)
+
+    # Build parameter list string for the eval'd Proc
+    param_parts = pos_params.map(&:to_s)
+    req_kw_params.each { |n| param_parts << "#{n}:" }
+    opt_kw_params.each { |n| param_parts << "#{n}: sentinel" }
+    param_str = param_parts.join(", ")
+
+    # Build validation code for positional args
+    check_lines = []
+    pos_params.each_with_index do |name, i|
+      if arg_raw_types[i]
+        check_lines << "unless #{name}.is_a?(arg_raw_types[#{i}])"
+      else
+        check_lines << "unless method_sig.arg_types[#{i}][1].valid?(#{name})"
+      end
+      check_lines << "  CallValidation.report_error(method_sig, method_sig.arg_types[#{i}][1].error_message_for_obj(#{name}), 'Parameter', #{name.inspect}, method_sig.arg_types[#{i}][1], #{name}, caller_offset: -1)"
+      check_lines << "end"
+    end
+
+    # Build validation code for kwargs
+    (req_kw_params + opt_kw_params).each do |name|
+      is_opt = opt_kw_params.include?(name)
+      raw = kw_raw_types[name]
+      if is_opt && raw
+        check_lines << "unless #{name}.equal?(sentinel) || #{name}.is_a?(kw_raw_types[#{name.inspect}])"
+      elsif is_opt
+        check_lines << "unless #{name}.equal?(sentinel) || method_sig.kwarg_types[#{name.inspect}].valid?(#{name})"
+      elsif raw
+        check_lines << "unless #{name}.is_a?(kw_raw_types[#{name.inspect}])"
+      else
+        check_lines << "unless method_sig.kwarg_types[#{name.inspect}].valid?(#{name})"
+      end
+      check_lines << "  CallValidation.report_error(method_sig, method_sig.kwarg_types[#{name.inspect}].error_message_for_obj(#{name}), 'Parameter', #{name.inspect}, method_sig.kwarg_types[#{name.inspect}], #{name}, caller_offset: -1)"
+      check_lines << "end"
+    end
+    check_code = check_lines.join("\n")
+
+    # Build forwarding code
+    fwd_pos = pos_params.join(", ")
+    req_kw_fwd = req_kw_params.map { |n| "#{n}: #{n}" }.join(", ")
+
+    if opt_kw_params.empty?
+      # All kwargs required — simple forward
+      all_kw_fwd = (req_kw_params + opt_kw_params).map { |n| "#{n}: #{n}" }.join(", ")
+      all_args = [fwd_pos, all_kw_fwd].reject(&:empty?).join(", ")
+      fwd_code = "original_method.bind_call(self, #{all_args}, &blk)"
+    elsif opt_kw_params.length == 1
+      n = opt_kw_params[0]
+      base_args = [fwd_pos, req_kw_fwd].reject(&:empty?).join(", ")
+      full_args = [fwd_pos, req_kw_fwd, "#{n}: #{n}"].reject(&:empty?).join(", ")
+      fwd_code = "if #{n}.equal?(sentinel)\n  original_method.bind_call(self, #{base_args}, &blk)\nelse\n  original_method.bind_call(self, #{full_args}, &blk)\nend"
+    else
+      # 2 optional kwargs — reconstruct a small hash
+      base_args = [fwd_pos, req_kw_fwd].reject(&:empty?).join(", ")
+      kw_build = opt_kw_params.map { |n| "__kw[:#{n}] = #{n} unless #{n}.equal?(sentinel)" }.join("\n")
+      fwd_code = "__kw = {#{req_kw_fwd}}\n#{kw_build}\noriginal_method.bind_call(self, #{fwd_pos}#{fwd_pos.empty? ? '' : ', '}**__kw, &blk)"
+    end
+
+    # Build return handling
+    if is_void
+      body_code = "#{check_code}\n#{fwd_code}\n::T::Private::Types::Void::VOID"
+    else
+      body_code = <<~BODY
+        #{check_code}
+        __rv = #{fwd_code}
+        message = method_sig.effective_return_type.error_message_for_obj(__rv)
+        if message
+          CallValidation.report_error(method_sig, message, 'Return value', nil, method_sig.effective_return_type, __rv, caller_offset: -1)
+        end
+        __rv
+      BODY
+    end
+
+    # Use a helper with minimal locals to avoid retaining generation-time
+    # temporaries in the Proc's closure
+    validator = _eval_kwargs_validator(param_str, body_code, KWARGS_NOT_PROVIDED,
+                                       original_method, method_sig, arg_raw_types, kw_raw_types)
+
+    T::Private::ClassUtils.def_with_visibility(mod, method_sig.method_name, original_visibility, &validator)
+  end
+
+  # Evaluates the kwargs validator Proc in a clean binding that only captures
+  # the runtime-needed variables (sentinel, original_method, method_sig, type arrays).
+  def self._eval_kwargs_validator(param_str, body_code, sentinel, original_method, method_sig, arg_raw_types, kw_raw_types) # rubocop:disable Metrics/ParameterLists
+    eval(<<~RUBY) # rubocop:disable Security/Eval
+      Proc.new do |#{param_str}, &blk|
+        #{body_code}
+      end
+    RUBY
   end
 
   def self.validate_call_skip_block_type(instance, original_method, method_sig, args, blk)
