@@ -96,7 +96,7 @@ module T::Private::Methods::CallValidation
     has_fixed_arity = method_sig.kwarg_types.empty? && !method_sig.has_rest && !method_sig.has_keyrest &&
       original_method.parameters.all? { |(kind, _name)| kind == :req || kind == :block }
     can_skip_block_type = method_sig.block_type.nil? || method_sig.block_type.valid?(nil)
-    ok_for_fast_path = has_fixed_arity && can_skip_block_type && !method_sig.bind && method_sig.arg_types.length < 5 && is_allowed_to_have_fast_path
+    ok_for_fast_path = has_fixed_arity && can_skip_block_type && !method_sig.bind && is_allowed_to_have_fast_path
 
     all_args_are_simple = ok_for_fast_path && method_sig.arg_types.all? { |_name, type| type.is_a?(T::Types::Simple) }
     all_args_are_simple_or_nilable = ok_for_fast_path && _all_args_are_simple_or_nilable?(method_sig.arg_types)
@@ -422,22 +422,23 @@ module T::Private::Methods::CallValidation
   # alias_name is interpolated as a literal method name in body_code (direct dispatch).
   # Pre-extracts type objects to local variables (_t0, _t1, ..., _rt) for faster
   # closure access — YJIT optimizes local variable reads better than array indexing.
+  # Supports arbitrary arity by generating local declarations dynamically inside eval.
   def self._eval_positional_validator(param_str, body_code, method_sig, arg_raw_types, arg_type_objs, return_raw_type, arg_nilable_types = nil, arg_nilable_objs = nil) # rubocop:disable Metrics/ParameterLists
-    # Pre-extract to locals for the eval closure. The body_code references
-    # _t0, _t1, ... for type checks, _to0, _to1, ... for error type objects,
-    # and _rt for return type.
-    types = arg_raw_types || arg_type_objs || arg_nilable_types
-    _t0 = types[0] if types && types.length > 0
-    _t1 = types[1] if types && types.length > 1
-    _t2 = types[2] if types && types.length > 2
-    _t3 = types[3] if types && types.length > 3
-    # For nilable error reporting, extract the type objects
-    _to0 = arg_nilable_objs[0] if arg_nilable_objs && arg_nilable_objs.length > 0
-    _to1 = arg_nilable_objs[1] if arg_nilable_objs && arg_nilable_objs.length > 1
-    _to2 = arg_nilable_objs[2] if arg_nilable_objs && arg_nilable_objs.length > 2
-    _to3 = arg_nilable_objs[3] if arg_nilable_objs && arg_nilable_objs.length > 3
+    # These locals are visible to eval (current method binding).
+    # The eval'd code references them to extract type objects into _tN locals.
+    _types = arg_raw_types || arg_type_objs || arg_nilable_types
+    _nilable_objs = arg_nilable_objs
     _rt = return_raw_type
+
+    # Build local variable extraction code for the eval'd Proc closure.
+    # _t0, _t1, ... for type checks; _to0, _to1, ... for nilable error objects.
+    setup_lines = []
+    _types&.each_index { |i| setup_lines << "_t#{i} = _types[#{i}]" }
+    _nilable_objs&.each_index { |i| setup_lines << "_to#{i} = _nilable_objs[#{i}]" }
+    setup_code = setup_lines.join("\n")
+
     eval(<<~RUBY) # rubocop:disable Security/Eval
+      #{setup_code}
       Proc.new do |#{param_str}|
         #{body_code}
       end

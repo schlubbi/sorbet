@@ -50,6 +50,13 @@ module SigBench
   sig { params(a: Integer, b: Integer, c: Integer).void }
   def self.three_args(a, b, c); end
 
+  # High-arity fast path (5+ args, previously fell through to slow path)
+  sig { params(a: Integer, b: Integer, c: Integer, d: Integer, e: Integer).returns(Integer) }
+  def self.five_args(a, b, c, d, e); a; end
+
+  sig { params(a: Integer, b: Integer, c: Integer, d: Integer, e: Integer, f: Integer, g: Integer, h: Integer).void }
+  def self.eight_args(a, b, c, d, e, f, g, h); end
+
   # No args
   sig { returns(Integer) }
   def self.no_args; 42; end
@@ -98,6 +105,10 @@ AR.bench(n_iter: N, warmup: 2000) do
 
   # Multi-arg
   SigBench.three_args(1, 2, 3)
+
+  # High-arity
+  SigBench.five_args(1, 2, 3, 4, 5)
+  SigBench.eight_args(1, 2, 3, 4, 5, 6, 7, 8)
 
   # No args
   SigBench.no_args
