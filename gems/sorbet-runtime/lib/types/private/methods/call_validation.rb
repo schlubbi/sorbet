@@ -281,9 +281,21 @@ module T::Private::Methods::CallValidation
 
     # Extract positional type locals
     arg_types.each_index do |i|
+      type = arg_types[i][1]
       setup_lines << "_t#{i} = _types[#{i}]\n"
+      if type.is_a?(T::Types::Simple)
+        setup_lines << "_rt#{i} = _t#{i}.raw_type\n"
+      elsif _is_nilable_type?(type)
+        # Pre-extract the non-NilClass raw type for nilable args at setup time
+        setup_lines << "_nrt#{i} = _t#{i}.instance_variable_get(:@raw_a).equal?(NilClass) ? _t#{i}.instance_variable_get(:@raw_b) : _t#{i}.instance_variable_get(:@raw_a)\n"
+      end
     end
-    setup_lines << "_rest_t = _rest_type\n"
+    if rest_type.is_a?(T::Types::Simple)
+      setup_lines << "_rest_t = _rest_type\n"
+      setup_lines << "_rest_rt = _rest_t.raw_type\n"
+    else
+      setup_lines << "_rest_t = _rest_type\n"
+    end
 
     # Build positional arg parameter names
     pos_params = arg_types.each_index.map { |i| "arg#{i}" }
@@ -293,31 +305,20 @@ module T::Private::Methods::CallValidation
     arg_types.each_with_index do |(name, type), i|
       if type.is_a?(T::Types::Simple)
         check_lines << <<~RUBY
-          unless arg#{i}.is_a?(_t#{i}.raw_type)
+          unless arg#{i}.is_a?(_rt#{i})
             T::Private::Methods::CallValidation.report_error(
               _method_sig, _t#{i}.error_message_for_obj(arg#{i}),
               'Parameter', :#{name}, _t#{i}, arg#{i}, caller_offset: 2)
           end
         RUBY
       elsif _is_nilable_type?(type)
-        raw = type.is_a?(T::Private::Types::SimplePairUnion) ? type.raw_type : nil
-        if raw
-          check_lines << <<~RUBY
-            unless arg#{i}.nil? || arg#{i}.is_a?(_t#{i}.raw_type)
-              T::Private::Methods::CallValidation.report_error(
-                _method_sig, _t#{i}.error_message_for_obj(arg#{i}),
-                'Parameter', :#{name}, _t#{i}, arg#{i}, caller_offset: 2)
-            end
-          RUBY
-        else
-          check_lines << <<~RUBY
-            unless _t#{i}.valid?(arg#{i})
-              T::Private::Methods::CallValidation.report_error(
-                _method_sig, _t#{i}.error_message_for_obj(arg#{i}),
-                'Parameter', :#{name}, _t#{i}, arg#{i}, caller_offset: 2)
-            end
-          RUBY
-        end
+        check_lines << <<~RUBY
+          unless arg#{i}.nil? || arg#{i}.is_a?(_nrt#{i})
+            T::Private::Methods::CallValidation.report_error(
+              _method_sig, _t#{i}.error_message_for_obj(arg#{i}),
+              'Parameter', :#{name}, _t#{i}, arg#{i}, caller_offset: 2)
+          end
+        RUBY
       else
         check_lines << <<~RUBY
           unless _t#{i}.valid?(arg#{i})
@@ -334,7 +335,7 @@ module T::Private::Methods::CallValidation
     if rest_type.is_a?(T::Types::Simple)
       check_lines << <<~RUBY
         _rest.each do |_r|
-          unless _r.is_a?(_rest_t.raw_type)
+          unless _r.is_a?(_rest_rt)
             T::Private::Methods::CallValidation.report_error(
               _method_sig, _rest_t.error_message_for_obj(_r),
               'Parameter', :#{rest_name}, _rest_t, _r, caller_offset: 2)
@@ -342,28 +343,17 @@ module T::Private::Methods::CallValidation
         end
       RUBY
     elsif _is_nilable_type?(rest_type)
-      raw = rest_type.is_a?(T::Private::Types::SimplePairUnion) ? rest_type.raw_type : nil
-      if raw
-        check_lines << <<~RUBY
-          _rest.each do |_r|
-            unless _r.nil? || _r.is_a?(_rest_t.raw_type)
-              T::Private::Methods::CallValidation.report_error(
-                _method_sig, _rest_t.error_message_for_obj(_r),
-                'Parameter', :#{rest_name}, _rest_t, _r, caller_offset: 2)
-            end
+      # Pre-extract non-NilClass raw type at setup time
+      setup_lines << "_rest_nrt = _rest_t.instance_variable_get(:@raw_a).equal?(NilClass) ? _rest_t.instance_variable_get(:@raw_b) : _rest_t.instance_variable_get(:@raw_a)\n"
+      check_lines << <<~RUBY
+        _rest.each do |_r|
+          unless _r.nil? || _r.is_a?(_rest_nrt)
+            T::Private::Methods::CallValidation.report_error(
+              _method_sig, _rest_t.error_message_for_obj(_r),
+              'Parameter', :#{rest_name}, _rest_t, _r, caller_offset: 2)
           end
-        RUBY
-      else
-        check_lines << <<~RUBY
-          _rest.each do |_r|
-            unless _rest_t.valid?(_r)
-              T::Private::Methods::CallValidation.report_error(
-                _method_sig, _rest_t.error_message_for_obj(_r),
-                'Parameter', :#{rest_name}, _rest_t, _r, caller_offset: 2)
-            end
-          end
-        RUBY
-      end
+        end
+      RUBY
     else
       check_lines << <<~RUBY
         _rest.each do |_r|
@@ -385,6 +375,17 @@ module T::Private::Methods::CallValidation
       check_lines << "T::Private::Types::Void::VOID\n"
     elsif skip_return
       check_lines << "__rv\n"
+    elsif return_type.is_a?(T::Types::Simple)
+      # Inline Simple return type as is_a? (saves method dispatch)
+      setup_lines << "_ret_rt = _return_type.raw_type\n"
+      check_lines << <<~RUBY
+        unless __rv.is_a?(_ret_rt)
+          T::Private::Methods::CallValidation.report_error(
+            _method_sig, _return_type.error_message_for_obj(__rv),
+            'Return value', nil, _return_type, __rv)
+        end
+        __rv
+      RUBY
     else
       check_lines << <<~RUBY
         unless _return_type.valid?(__rv)
