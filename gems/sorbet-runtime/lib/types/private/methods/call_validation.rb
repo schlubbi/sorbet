@@ -100,7 +100,7 @@ module T::Private::Methods::CallValidation
     ok_for_fast_path = has_fixed_arity && can_skip_block_type && !method_sig.bind && is_allowed_to_have_fast_path
 
     all_args_are_simple = ok_for_fast_path && method_sig.arg_types.all? { |_name, type| type.is_a?(T::Types::Simple) }
-    all_args_are_simple_or_nilable = ok_for_fast_path && _all_args_are_simple_or_nilable?(method_sig.arg_types)
+    all_args_are_simple_or_nilable = all_args_are_simple || (ok_for_fast_path && _all_args_are_simple_or_nilable?(method_sig.arg_types))
     simple_method = all_args_are_simple && method_sig.effective_return_type.is_a?(T::Types::Simple)
     simple_procedure = all_args_are_simple && method_sig.effective_return_type.is_a?(T::Private::Types::Void)
 
