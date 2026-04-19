@@ -95,24 +95,32 @@ module T::Private::Methods::CallValidation
 
     T::Configuration.without_ruby_warnings do
       T::Private::DeclState.current.without_on_method_added do
+        # Install the original method under a private alias so validators
+        # can forward via direct method call instead of bind_call.
+        alias_name = :"__sorbet_orig_#{method_sig.method_name}"
+        mod.module_exec do
+          private
+          define_method(alias_name, original_method)
+        end
+
         if simple_method
-          create_validator_method_fast(mod, original_method, method_sig, original_visibility)
+          create_validator_method_fast_alias(mod, alias_name, method_sig, original_visibility)
         elsif returns_anything_method
-          create_validator_method_skip_return_fast(mod, original_method, method_sig, original_visibility)
+          create_validator_method_skip_return_fast_alias(mod, alias_name, method_sig, original_visibility)
         elsif simple_procedure
-          create_validator_procedure_fast(mod, original_method, method_sig, original_visibility)
+          create_validator_procedure_fast_alias(mod, alias_name, method_sig, original_visibility)
         elsif ok_for_fast_path && method_sig.effective_return_type.is_a?(T::Private::Types::Void)
-          create_validator_procedure_medium(mod, original_method, method_sig, original_visibility)
+          create_validator_procedure_medium_alias(mod, alias_name, method_sig, original_visibility)
         elsif ok_for_fast_path && return_is_ignorable
-          create_validator_method_skip_return_medium(mod, original_method, method_sig, original_visibility)
+          create_validator_method_skip_return_medium_alias(mod, alias_name, method_sig, original_visibility)
         elsif ok_for_fast_path
-          create_validator_method_medium(mod, original_method, method_sig, original_visibility)
+          create_validator_method_medium_alias(mod, alias_name, method_sig, original_visibility)
         elsif can_skip_block_type && !method_sig.has_rest && !method_sig.has_keyrest && !method_sig.bind &&
               !method_sig.kwarg_types.empty? &&
               original_method.parameters.count { |kind, _| kind == :key } <= 2
           # Specialized kwargs validator: names kwargs directly to avoid *args Array allocation.
           # Limited to methods without rest/keyrest/bind and with ≤2 optional kwargs.
-          create_validator_kwargs_skip_block_type(mod, original_method, method_sig, original_visibility)
+          create_validator_kwargs_skip_block_type(mod, original_method, method_sig, original_visibility, alias_name)
         elsif can_skip_block_type
           # The Ruby VM already validates that any block passed to a method
           # must be either `nil` or a `Proc` object, so there's no need to also
@@ -136,7 +144,7 @@ module T::Private::Methods::CallValidation
   # eliminating the *args Array allocation from the generic slow path.
   # This is only used for methods with kwargs, no rest/keyrest/bind,
   # skippable block type, and ≤2 optional kwargs.
-  def self.create_validator_kwargs_skip_block_type(mod, original_method, method_sig, original_visibility)
+  def self.create_validator_kwargs_skip_block_type(mod, original_method, method_sig, original_visibility, alias_name = nil)
     sentinel = KWARGS_NOT_PROVIDED
     params = original_method.parameters
 
@@ -152,15 +160,16 @@ module T::Private::Methods::CallValidation
       end
     end
 
-    # Install the original method under a private alias so the validator
-    # can forward via direct method call (zero-alloc for kwargs) instead of
-    # bind_call (which allocates a Hash per call when forwarding kwargs).
-    alias_name = :"__sorbet_orig_#{method_sig.method_name}"
-    T::Private::DeclState.current.without_on_method_added do
-      T::Configuration.without_ruby_warnings do
-        mod.send(:define_method, method_sig.method_name, original_method)
-        mod.send(:alias_method, alias_name, method_sig.method_name)
-        mod.send(:private, alias_name)
+    # Install the original method under a private alias if not already done
+    # (In most cases, this is already done in create_validator_method)
+    if alias_name.nil?
+      alias_name = :"__sorbet_orig_#{method_sig.method_name}"
+      T::Private::DeclState.current.without_on_method_added do
+        T::Configuration.without_ruby_warnings do
+          mod.send(:define_method, method_sig.method_name, original_method)
+          mod.send(:alias_method, alias_name, method_sig.method_name)
+          mod.send(:private, alias_name)
+        end
       end
     end
 
@@ -253,15 +262,102 @@ module T::Private::Methods::CallValidation
     T::Private::ClassUtils.def_with_visibility(mod, method_sig.method_name, original_visibility, &validator)
   end
 
-  # Evaluates the kwargs validator Proc in a clean binding that only captures
-  # the runtime-needed variables (sentinel, method_sig, type arrays).
-  def self._eval_kwargs_validator(param_str, body_code, sentinel, method_sig, arg_raw_types, kw_raw_types) # rubocop:disable Metrics/ParameterLists
+  # Generic eval-based validator factory for fast/medium validators with alias forwarding.
+  # Uses eval to interpolate alias_name as a literal method call (direct dispatch, not send).
+  # kind: :method (check return), :procedure (void), :skip_return (no return check)
+  # type_kind: :fast (is_a? with raw_type), :medium (.valid? with type object)
+  def self._create_alias_validator(mod, alias_name, method_sig, original_visibility, kind, type_kind) # rubocop:disable Metrics/ParameterLists
+    arg_types = method_sig.arg_types
+    arity = arg_types.length
+    arg_names = arity.times.map { |i| "arg#{i}" }
+    param_str = (arg_names + ["&blk"]).join(", ")
+    alias_str = alias_name.to_s
+
+    # For method names that aren't valid direct-call identifiers (e.g. `foo=`, `==`),
+    # fall back to send-based dispatch which is still faster than bind_call.
+    use_send = !(alias_str =~ /\A[a-z_][a-zA-Z0-9_]*[!?]?\z/)
+
+    # Build type check code
+    check_lines = []
+    if type_kind == :fast
+      arg_raw_types = arg_types.map { |_, t| t.raw_type }
+      arg_names.each_with_index do |name, i|
+        check_lines << "unless #{name}.is_a?(arg_raw_types[#{i}])"
+        check_lines << "  CallValidation.report_error(method_sig, method_sig.arg_types[#{i}][1].error_message_for_obj(#{name}), 'Parameter', method_sig.arg_types[#{i}][0], arg_raw_types[#{i}], #{name}, caller_offset: -1)"
+        check_lines << "end"
+      end
+    else # :medium
+      arg_type_objs = arg_types.map { |_, t| t }
+      arg_names.each_with_index do |name, i|
+        check_lines << "unless arg_type_objs[#{i}].valid?(#{name})"
+        check_lines << "  CallValidation.report_error(method_sig, arg_type_objs[#{i}].error_message_for_obj(#{name}), 'Parameter', method_sig.arg_types[#{i}][0], arg_type_objs[#{i}], #{name}, caller_offset: -1)"
+        check_lines << "end"
+      end
+    end
+    check_code = check_lines.join("\n")
+
+    # Build forwarding + return handling
+    fwd_args = (arg_names + ["&blk"]).join(", ")
+    call_expr = use_send ? "__send__(:\"#{alias_str}\", #{fwd_args})" : "#{alias_str}(#{fwd_args})"
+
+    case kind
+    when :method
+      if type_kind == :fast
+        return_raw_type = method_sig.effective_return_type.raw_type
+        body_code = "#{check_code}\n__rv = #{call_expr}\nunless __rv.is_a?(return_raw_type)\n  message = method_sig.effective_return_type.error_message_for_obj(__rv)\n  if message\n    CallValidation.report_error(method_sig, message, 'Return value', nil, method_sig.effective_return_type, __rv, caller_offset: -1)\n  end\nend\n__rv"
+      else
+        body_code = "#{check_code}\n__rv = #{call_expr}\nunless method_sig.effective_return_type.valid?(__rv)\n  message = method_sig.effective_return_type.error_message_for_obj(__rv)\n  if message\n    CallValidation.report_error(method_sig, message, 'Return value', nil, method_sig.effective_return_type, __rv, caller_offset: -1)\n  end\nend\n__rv"
+      end
+    when :procedure
+      body_code = "#{check_code}\n#{call_expr}\n::T::Private::Types::Void::VOID"
+    when :skip_return
+      body_code = "#{check_code}\n#{call_expr}"
+    end
+
+    validator = _eval_positional_validator(param_str, body_code, method_sig,
+                                           type_kind == :fast ? arg_raw_types : nil,
+                                           type_kind == :medium ? arg_type_objs : nil,
+                                           (type_kind == :fast && kind == :method) ? return_raw_type : nil)
+
+    T::Private::ClassUtils.def_with_visibility(mod, method_sig.method_name, original_visibility, &validator)
+  end
+
+  # Evaluates a positional-arg validator Proc in a clean binding.
+  # alias_name is interpolated as a literal method name in body_code (direct dispatch).
+  def self._eval_positional_validator(param_str, body_code, method_sig, arg_raw_types, arg_type_objs, return_raw_type) # rubocop:disable Metrics/ParameterLists
     eval(<<~RUBY) # rubocop:disable Security/Eval
-      Proc.new do |#{param_str}, &blk|
+      Proc.new do |#{param_str}|
         #{body_code}
       end
     RUBY
   end
+
+  # Alias-based fast validators (Simple types, is_a? checks)
+  def self.create_validator_method_fast_alias(mod, alias_name, method_sig, original_visibility)
+    _create_alias_validator(mod, alias_name, method_sig, original_visibility, :method, :fast)
+  end
+
+  def self.create_validator_procedure_fast_alias(mod, alias_name, method_sig, original_visibility)
+    _create_alias_validator(mod, alias_name, method_sig, original_visibility, :procedure, :fast)
+  end
+
+  def self.create_validator_method_skip_return_fast_alias(mod, alias_name, method_sig, original_visibility)
+    _create_alias_validator(mod, alias_name, method_sig, original_visibility, :skip_return, :fast)
+  end
+
+  # Alias-based medium validators (complex types, .valid? checks)
+  def self.create_validator_method_medium_alias(mod, alias_name, method_sig, original_visibility)
+    _create_alias_validator(mod, alias_name, method_sig, original_visibility, :method, :medium)
+  end
+
+  def self.create_validator_procedure_medium_alias(mod, alias_name, method_sig, original_visibility)
+    _create_alias_validator(mod, alias_name, method_sig, original_visibility, :procedure, :medium)
+  end
+
+  def self.create_validator_method_skip_return_medium_alias(mod, alias_name, method_sig, original_visibility)
+    _create_alias_validator(mod, alias_name, method_sig, original_visibility, :skip_return, :medium)
+  end
+
 
   def self.validate_call_skip_block_type(instance, original_method, method_sig, args, blk)
     # This method is called for every `sig`. It's critical to keep it fast and
@@ -470,6 +566,16 @@ module T::Private::Methods::CallValidation
       value: value,
       location: caller_loc
     )
+  end
+
+  # Evaluates the kwargs validator Proc in a clean binding that only captures
+  # the runtime-needed variables (sentinel, method_sig, type arrays).
+  def self._eval_kwargs_validator(param_str, body_code, sentinel, method_sig, arg_raw_types, kw_raw_types) # rubocop:disable Metrics/ParameterLists
+    eval(<<~RUBY) # rubocop:disable Security/Eval
+      Proc.new do |#{param_str}, &blk|
+        #{body_code}
+      end
+    RUBY
   end
 end
 
