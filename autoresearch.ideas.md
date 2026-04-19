@@ -15,7 +15,7 @@
 ## High Impact — T.let / T.cast optimization
 
 - [ ] Optimize `T::Private::Casts.cast` for already-coerced types — skip `coerce_and_check_module_types` when `type` is already a `T::Types::Base` (currently always goes through coercion).
-- [ ] Fast-path T.let for Simple types: `T.let(x, Integer)` could inline to `raise unless x.is_a?(Integer)` without going through the full cast machinery.
+- [~] Fast-path T.let for Simple types: `T.let(x, Integer)` could inline to `raise unless x.is_a?(Integer)` without going through the full cast machinery.
 - [ ] Cache the coerced type in T.let call sites — the same `T.let(val, SomeType)` call site always passes the same type, so the coercion result could be memoized.
 
 ## Medium Impact — validator generation improvements
@@ -75,4 +75,4 @@
 
 ### From "Latency" (Manning) + allocation reduction patterns
 - [ ] Object pooling for Signature metadata — if Signature objects are created per-method-definition, consider interning/pooling for methods with identical type signatures. Same arg types → same Signature (p.165: "avoiding memory allocation with static allocation or object pooling")
-- [ ] Extend alias_method approach to fast/medium validators — if bind_call overhead also affects positional-only forwarding (unlikely for 0-alloc positional bind_call, but verify), the alias pattern could save ~30ns per call for ALL tiers
+- [~] Extend alias_method approach to fast/medium validators — if bind_call overhead also affects positional-only forwarding (unlikely for 0-alloc positional bind_call, but verify), the alias pattern could save ~30ns per call for ALL tiers

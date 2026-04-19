@@ -108,3 +108,12 @@ See `autoresearch.ideas.md`.
 - Must maintain backwards compatibility with the public API
 - Generated code in `call_validation_2_7.rb` is auto-generated — edit the generator or `call_validation.rb`
 - Type checking correctness must be preserved (wrong types must still raise)
+
+### Run 10 (discard): Inline T.let happy path
+Added `if type.is_a?(Module) && value.is_a?(type); return value; end` to T.let/T.cast.
+Result: +2.6% regression. Confirms batch 1 learning: adding branches to YJIT-hot paths is counterproductive.
+
+### Run 11 (keep): Eval-based alias forwarding for all positional validators
+Replaced bind_call with direct alias calls in fast/medium validators.
+Generic `_create_alias_validator` factory builds eval strings for any arity.
+Result: 130,080 → 103,188 µs (-20.7%). Cumulative: 205,281 → 103,188 µs (-49.7%).
