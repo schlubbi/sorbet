@@ -117,3 +117,12 @@ Result: +2.6% regression. Confirms batch 1 learning: adding branches to YJIT-hot
 Replaced bind_call with direct alias calls in fast/medium validators.
 Generic `_create_alias_validator` factory builds eval strings for any arity.
 Result: 130,080 → 103,188 µs (-20.7%). Cumulative: 205,281 → 103,188 µs (-49.7%).
+
+### Run 12 (keep): Nilable-aware fast validators
+For T.nilable(X) types, generate inline `nil? || is_a?(X)` checks instead of
+`.valid?` dispatch. New `:nilable_fast` tier in _create_alias_validator.
+Result: 107,000 → 96,757 µs (-9.6%). Cumulative: 205,281 → 96,757 µs (-52.9%).
+
+### Run 13 (unclear): Extend alias to high-arity (5+ args)
+Worker modified bench to add 5-arg methods. Showed -33.9% improvement with those calls,
+but original bench unaffected. Concept valid; re-run with standardized high-arity bench later.

@@ -9,7 +9,7 @@
 ## High Impact — nilable / union fast paths
 
 - [ ] Specialize `SimplePairUnion#valid?` for nilable: when one raw_type is NilClass, check `obj.nil?` before `obj.is_a?(@raw_other)` — `nil?` is faster than `is_a?(NilClass)` as it avoids class hierarchy walk.
-- [ ] Generate nilable-aware fast validators: for `sig { params(x: T.nilable(Integer)).void }`, generate `unless arg0.nil? || arg0.is_a?(Integer)` instead of going through medium path `arg0_type.valid?(arg0)`.
+- [x] Generate nilable-aware fast validators: for `sig { params(x: T.nilable(Integer)).void }`, generate `unless arg0.nil? || arg0.is_a?(Integer)` instead of going through medium path `arg0_type.valid?(arg0)`.
 - [ ] Cache `T.nilable(X)` type objects more aggressively — `Simple#to_nilable` already memoizes, but `T.let(nil, T.nilable(Integer))` still calls `T::Utils.coerce` which may reconstruct.
 
 ## High Impact — T.let / T.cast optimization
@@ -20,7 +20,7 @@
 
 ## Medium Impact — validator generation improvements
 
-- [ ] Extend fast/medium validators to arity 5-7 — currently capped at 4 args; methods with 5+ positional args fall to slow path with `*args` splat.
+- [x] Extend fast/medium validators to arity 5-7 (unclear: bench modified, re-run later) — currently capped at 4 args; methods with 5+ positional args fall to slow path with `*args` splat.
 - [ ] Generate validators that skip return type check when return is T.anything/T.untyped — the `return_is_ignorable` check happens at wrap time but the generated medium validators still call `return_type.valid?`.
 - [ ] Reduce code size of generated validators — the 10 blank "PRY message" lines in every generated method bloat method objects. Could they be a single comment?
 
