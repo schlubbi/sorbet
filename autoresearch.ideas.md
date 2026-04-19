@@ -35,13 +35,13 @@
 - [ ] Use `equal?` for NilClass comparison in `unwrap_nilable` and similar — `@raw_a.equal?(NilClass)` is already used in some places but `type == T::Utils::Nilable::NIL_TYPE` uses `==` elsewhere.
 - [ ] Audit `Hash.new` in hot paths — `@kwarg_types` in Signature uses a regular Hash; pre-sizing with `Hash.new(capacity: N)` where N matches typical kwarg count.
 - [ ] `String#freeze` audit — ensure all string literals in error paths are frozen (already `frozen_string_literal: true` but interpolated strings may allocate).
-- [ ] Use `instance_of?` instead of `is_a?` in fast validators where the type is a leaf class (Integer, String, Symbol, Float, NilClass, TrueClass, FalseClass) — avoids ancestor chain walk.
+- [x] Use `instance_of?` instead of `is_a?` in fast validators where the type is a leaf class (Integer, String, Symbol, Float, NilClass, TrueClass, FalseClass) — avoids ancestor chain walk.
 
 ## Speculative
 
 - [ ] Investigate whether `define_method` closures in generated validators cause YJIT deopt churn vs `module_eval` with string code — the fast path already uses `def_with_visibility` which uses `module_eval`.
 - [ ] Profile the `method_sig.bind` check in validate_call — it's checked on every slow-path call but bind is rare. Could we split into bind/no-bind variants?
-- [ ] Explore using `...` (forward-all) syntax in slow-path wrappers on Ruby 3.1+ to avoid `*args` splat allocation.
+- [x] Explore using `...` (forward-all) syntax in slow-path wrappers on Ruby 3.1+ to avoid `*args` splat allocation.
 
 ## Byroot-derived ideas (from pi playbooks)
 

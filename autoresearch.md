@@ -141,3 +141,20 @@ second fast path in Casts.cast. Skips `coerce_and_check_module_types` +
 Added `@nilable_cache` hash to `T` module. `T.nilable(Integer)` now returns a
 cached result instead of re-computing coerce + union_of_types each call.
 T.nilable per-call: 256ns → 53ns (-79%). Full bench: 76,355 → 65,311 µs.
+
+### Run 22: Micro-optimization sweep — ALL DISCARDED (diminishing returns)
+Explored 7 approaches in Casts.cast and T.let:
+1. **T.let inline fast paths**: Adding Module+Base checks to T.let makes method body
+   too large for YJIT — 54-66% regression for Module types.
+2. **Polymorphic dispatch** (`type.__sorbet_fast_check__(value)`): ~10ns savings on
+   nilable types but requires monkey-patching Module class. Too invasive.
+3. **case/when dispatch**: Uses `===` which is slower for T::Types::Base ancestor check.
+4. **Base-first order**: Helps nilable (-10ns) but hurts Module (+6ns). Net zero.
+5. **`__id__`-based cache key**: 2ns faster but correctness risk from id reuse after GC.
+6. **Forward-all `...` syntax**: 43% faster forwarding but can't use — validators
+   must name parameters for type checking.
+7. **`instance_of?` for leaf types**: Already known regression from run 4 (+12.5%).
+
+**Conclusion**: At 65K µs (-68% from baseline), we're near the YJIT performance floor
+for runtime type checking in Ruby. Remaining per-call time is dominated by fundamental
+Ruby method dispatch overhead (15-20ns per frame) and `is_a?` checks (5ns each).
