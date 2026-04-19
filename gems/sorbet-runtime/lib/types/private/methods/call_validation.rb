@@ -461,13 +461,31 @@ module T::Private::Methods::CallValidation
     opt_kw_params.each { |n| param_parts << "#{n}: sentinel" }
     param_str = param_parts.join(", ")
 
+    # Build setup code: extract types to locals for faster YJIT closure access.
+    # _pt0, _pt1, ... for positional types; _kt_name for kwarg types.
+    setup_lines = []
+    pos_params.each_with_index do |_, i|
+      if arg_raw_types[i]
+        setup_lines << "_pt#{i} = arg_raw_types[#{i}]"
+      else
+        setup_lines << "_pto#{i} = method_sig.arg_types[#{i}][1]"
+      end
+    end
+    (req_kw_params + opt_kw_params).each do |name|
+      if kw_raw_types[name]
+        setup_lines << "_kt_#{name} = kw_raw_types[#{name.inspect}]"
+      else
+        setup_lines << "_kto_#{name} = method_sig.kwarg_types[#{name.inspect}]"
+      end
+    end
+
     # Build validation code for positional args
     check_lines = []
     pos_params.each_with_index do |name, i|
       if arg_raw_types[i]
-        check_lines << "unless #{name}.is_a?(arg_raw_types[#{i}])"
+        check_lines << "unless #{name}.is_a?(_pt#{i})"
       else
-        check_lines << "unless method_sig.arg_types[#{i}][1].valid?(#{name})"
+        check_lines << "unless _pto#{i}.valid?(#{name})"
       end
       check_lines << "  CallValidation.report_error(method_sig, method_sig.arg_types[#{i}][1].error_message_for_obj(#{name}), 'Parameter', #{name.inspect}, method_sig.arg_types[#{i}][1], #{name}, caller_offset: -1)"
       check_lines << "end"
@@ -478,13 +496,13 @@ module T::Private::Methods::CallValidation
       is_opt = opt_kw_params.include?(name)
       raw = kw_raw_types[name]
       if is_opt && raw
-        check_lines << "unless #{name}.equal?(sentinel) || #{name}.is_a?(kw_raw_types[#{name.inspect}])"
+        check_lines << "unless #{name}.equal?(sentinel) || #{name}.is_a?(_kt_#{name})"
       elsif is_opt
-        check_lines << "unless #{name}.equal?(sentinel) || method_sig.kwarg_types[#{name.inspect}].valid?(#{name})"
+        check_lines << "unless #{name}.equal?(sentinel) || _kto_#{name}.valid?(#{name})"
       elsif raw
-        check_lines << "unless #{name}.is_a?(kw_raw_types[#{name.inspect}])"
+        check_lines << "unless #{name}.is_a?(_kt_#{name})"
       else
-        check_lines << "unless method_sig.kwarg_types[#{name.inspect}].valid?(#{name})"
+        check_lines << "unless _kto_#{name}.valid?(#{name})"
       end
       check_lines << "  CallValidation.report_error(method_sig, method_sig.kwarg_types[#{name.inspect}].error_message_for_obj(#{name}), 'Parameter', #{name.inspect}, method_sig.kwarg_types[#{name.inspect}], #{name}, caller_offset: -1)"
       check_lines << "end"
@@ -546,7 +564,8 @@ module T::Private::Methods::CallValidation
     
     validator = _eval_kwargs_validator(param_str, body_code, KWARGS_NOT_PROVIDED,
                                        method_sig, arg_raw_types, kw_raw_types,
-                                       return_raw_type: return_raw_type, needs_block: needs_block)
+                                       return_raw_type: return_raw_type, needs_block: needs_block,
+                                       setup_code: setup_lines.join("\n"))
 
     T::Private::ClassUtils.def_with_visibility(mod, method_sig.method_name, original_visibility, &validator)
   end
@@ -966,16 +985,18 @@ module T::Private::Methods::CallValidation
 
   # Evaluates the kwargs validator Proc in a clean binding that only captures
   # the runtime-needed variables (sentinel, method_sig, type arrays).
-  def self._eval_kwargs_validator(param_str, body_code, sentinel, method_sig, arg_raw_types, kw_raw_types, return_raw_type: nil, needs_block: true) # rubocop:disable Metrics/ParameterLists
+  def self._eval_kwargs_validator(param_str, body_code, sentinel, method_sig, arg_raw_types, kw_raw_types, return_raw_type: nil, needs_block: true, setup_code: nil) # rubocop:disable Metrics/ParameterLists
     _rt = return_raw_type
     if needs_block
       eval(<<~RUBY) # rubocop:disable Security/Eval
+        #{setup_code}
         Proc.new do |#{param_str}, &blk|
           #{body_code}
         end
       RUBY
     else
       eval(<<~RUBY) # rubocop:disable Security/Eval
+        #{setup_code}
         Proc.new do |#{param_str}|
           #{body_code}
         end
