@@ -608,7 +608,15 @@ module T::Private::Methods::CallValidation
     else # :medium
       arg_type_objs = arg_types.map { |_, t| t }
       arg_names.each_with_index do |name, i|
-        check_lines << "unless _t#{i}.valid?(#{name})"
+        type_obj = arg_type_objs[i]
+        if type_obj.is_a?(T::Private::Types::SimplePairUnion)
+          # Inline pair union: extract raw modules for direct is_a? checks
+          # instead of dispatching through valid? (saves ~14ns/arg from avoiding
+          # method dispatch + ivar loads)
+          check_lines << "unless #{name}.is_a?(_t#{i}_a) || #{name}.is_a?(_t#{i}_b)"
+        else
+          check_lines << "unless _t#{i}.valid?(#{name})"
+        end
         check_lines << "  CallValidation.report_error(method_sig, _t#{i}.error_message_for_obj(#{name}), 'Parameter', method_sig.arg_types[#{i}][0], _t#{i}, #{name}, caller_offset: -1)"
         check_lines << "end"
       end
@@ -628,6 +636,9 @@ module T::Private::Methods::CallValidation
       if type_kind == :fast
         return_raw_type = method_sig.effective_return_type.raw_type
         body_code = "#{check_code}\n__rv = #{call_expr}\nunless __rv.is_a?(_rt)\n  message = method_sig.effective_return_type.error_message_for_obj(__rv)\n  if message\n    CallValidation.report_error(method_sig, message, 'Return value', nil, method_sig.effective_return_type, __rv, caller_offset: -1)\n  end\nend\n__rv"
+      elsif type_kind == :medium && method_sig.effective_return_type.is_a?(T::Private::Types::SimplePairUnion)
+        # Inline pair union return check: direct is_a? vs dispatching valid?
+        body_code = "#{check_code}\n__rv = #{call_expr}\nunless __rv.is_a?(_rt_a) || __rv.is_a?(_rt_b)\n  message = method_sig.effective_return_type.error_message_for_obj(__rv)\n  if message\n    CallValidation.report_error(method_sig, message, 'Return value', nil, method_sig.effective_return_type, __rv, caller_offset: -1)\n  end\nend\n__rv"
       else
         body_code = "#{check_code}\n__rv = #{call_expr}\nunless method_sig.effective_return_type.valid?(__rv)\n  message = method_sig.effective_return_type.error_message_for_obj(__rv)\n  if message\n    CallValidation.report_error(method_sig, message, 'Return value', nil, method_sig.effective_return_type, __rv, caller_offset: -1)\n  end\nend\n__rv"
       end
@@ -671,11 +682,25 @@ module T::Private::Methods::CallValidation
     _nilable_objs = arg_nilable_objs
     _rt = return_raw_type
 
+    # For medium path with SimplePairUnion return types, extract raw modules
+    _rt_obj = (arg_type_objs && !return_raw_type) ? method_sig.effective_return_type : nil
+
     # Build local variable extraction code for the eval'd Proc closure.
     # _t0, _t1, ... for type checks; _to0, _to1, ... for nilable error objects.
+    # For medium path: SimplePairUnion types also get _tN_a, _tN_b for inline is_a?.
     setup_lines = []
-    _types&.each_index { |i| setup_lines << "_t#{i} = _types[#{i}]" }
+    _types&.each_index do |i|
+      setup_lines << "_t#{i} = _types[#{i}]"
+      if arg_type_objs && _types[i].is_a?(T::Private::Types::SimplePairUnion)
+        setup_lines << "_t#{i}_a = _t#{i}.instance_variable_get(:@raw_a)"
+        setup_lines << "_t#{i}_b = _t#{i}.instance_variable_get(:@raw_b)"
+      end
+    end
     _nilable_objs&.each_index { |i| setup_lines << "_to#{i} = _nilable_objs[#{i}]" }
+    if _rt_obj.is_a?(T::Private::Types::SimplePairUnion)
+      setup_lines << "_rt_a = _rt_obj.instance_variable_get(:@raw_a)"
+      setup_lines << "_rt_b = _rt_obj.instance_variable_get(:@raw_b)"
+    end
     setup_code = setup_lines.join("\n")
 
     eval(<<~RUBY) # rubocop:disable Security/Eval
