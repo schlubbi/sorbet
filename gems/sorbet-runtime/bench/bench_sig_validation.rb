@@ -64,9 +64,29 @@ module SigBench
   # Block params
   sig { params(x: Integer, blk: T.nilable(T.proc.void)).void }
   def self.with_nilable_block(x, &blk); end
+
+  # Union/complex types (medium path)
+  sig { params(x: T.any(Integer, String)).void }
+  def self.union_param(x); end
+
+  # T.cast target
+  sig { params(x: T.untyped).returns(Integer) }
+  def self.cast_target(x); T.cast(x, Integer); end
+
+  # Rest args (true slow path — cannot be optimized with eval)
+  sig { params(args: Integer).void }
+  def self.rest_args(*args); end
+
+  # Instance method (verify same perf as class methods)
+  class InstanceExample
+    extend T::Sig
+    sig { params(x: Integer).returns(Integer) }
+    def run(x); x; end
+  end
 end
 
 EXAMPLE = SigBench::Example.new
+BENCH_INSTANCE = SigBench::InstanceExample.new
 MY_PROC = proc {}
 N = 50_000
 
@@ -116,6 +136,19 @@ AR.bench(n_iter: N, warmup: 2000) do
   # Block
   SigBench.with_nilable_block(1)
   SigBench.with_nilable_block(1, &MY_PROC)
+
+  # Union/complex types
+  SigBench.union_param(1)
+  SigBench.union_param("hello")
+
+  # T.cast
+  SigBench.cast_target(42)
+
+  # Rest args (slow path)
+  SigBench.rest_args(1, 2, 3)
+
+  # Instance method
+  BENCH_INSTANCE.run(1)
 
   # T.let / T.must
   T.let(1, Integer)
