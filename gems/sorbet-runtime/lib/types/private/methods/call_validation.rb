@@ -152,6 +152,18 @@ module T::Private::Methods::CallValidation
       end
     end
 
+    # Install the original method under a private alias so the validator
+    # can forward via direct method call (zero-alloc for kwargs) instead of
+    # bind_call (which allocates a Hash per call when forwarding kwargs).
+    alias_name = :"__sorbet_orig_#{method_sig.method_name}"
+    T::Private::DeclState.current.without_on_method_added do
+      T::Configuration.without_ruby_warnings do
+        mod.send(:define_method, method_sig.method_name, original_method)
+        mod.send(:alias_method, alias_name, method_sig.method_name)
+        mod.send(:private, alias_name)
+      end
+    end
+
     # Precompute raw types for Simple type args (for direct is_a? checks)
     arg_raw_types = method_sig.arg_types.map { |_, t| t.is_a?(T::Types::Simple) ? t.raw_type : nil }
     kw_raw_types = {}
@@ -205,17 +217,17 @@ module T::Private::Methods::CallValidation
       # All kwargs required — simple forward
       all_kw_fwd = (req_kw_params + opt_kw_params).map { |n| "#{n}: #{n}" }.join(", ")
       all_args = [fwd_pos, all_kw_fwd].reject(&:empty?).join(", ")
-      fwd_code = "original_method.bind_call(self, #{all_args}, &blk)"
+      fwd_code = "#{alias_name}(#{all_args}, &blk)"
     elsif opt_kw_params.length == 1
       n = opt_kw_params[0]
       base_args = [fwd_pos, req_kw_fwd].reject(&:empty?).join(", ")
       full_args = [fwd_pos, req_kw_fwd, "#{n}: #{n}"].reject(&:empty?).join(", ")
-      fwd_code = "if #{n}.equal?(sentinel)\n  original_method.bind_call(self, #{base_args}, &blk)\nelse\n  original_method.bind_call(self, #{full_args}, &blk)\nend"
+      fwd_code = "if #{n}.equal?(sentinel)\n  #{alias_name}(#{base_args}, &blk)\nelse\n  #{alias_name}(#{full_args}, &blk)\nend"
     else
       # 2 optional kwargs — reconstruct a small hash
       base_args = [fwd_pos, req_kw_fwd].reject(&:empty?).join(", ")
       kw_build = opt_kw_params.map { |n| "__kw[:#{n}] = #{n} unless #{n}.equal?(sentinel)" }.join("\n")
-      fwd_code = "__kw = {#{req_kw_fwd}}\n#{kw_build}\noriginal_method.bind_call(self, #{fwd_pos}#{fwd_pos.empty? ? '' : ', '}**__kw, &blk)"
+      fwd_code = "__kw = {#{req_kw_fwd}}\n#{kw_build}\n#{alias_name}(#{fwd_pos}#{fwd_pos.empty? ? '' : ', '}**__kw, &blk)"
     end
 
     # Build return handling
@@ -233,17 +245,17 @@ module T::Private::Methods::CallValidation
       BODY
     end
 
-    # Use a helper with minimal locals to avoid retaining generation-time
-    # temporaries in the Proc's closure
+    # No longer needs original_method in closure since forwarding uses the alias
+    
     validator = _eval_kwargs_validator(param_str, body_code, KWARGS_NOT_PROVIDED,
-                                       original_method, method_sig, arg_raw_types, kw_raw_types)
+                                       method_sig, arg_raw_types, kw_raw_types)
 
     T::Private::ClassUtils.def_with_visibility(mod, method_sig.method_name, original_visibility, &validator)
   end
 
   # Evaluates the kwargs validator Proc in a clean binding that only captures
-  # the runtime-needed variables (sentinel, original_method, method_sig, type arrays).
-  def self._eval_kwargs_validator(param_str, body_code, sentinel, original_method, method_sig, arg_raw_types, kw_raw_types) # rubocop:disable Metrics/ParameterLists
+  # the runtime-needed variables (sentinel, method_sig, type arrays).
+  def self._eval_kwargs_validator(param_str, body_code, sentinel, method_sig, arg_raw_types, kw_raw_types) # rubocop:disable Metrics/ParameterLists
     eval(<<~RUBY) # rubocop:disable Security/Eval
       Proc.new do |#{param_str}, &blk|
         #{body_code}
