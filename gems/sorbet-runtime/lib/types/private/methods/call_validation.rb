@@ -548,13 +548,30 @@ module T::Private::Methods::CallValidation
         end
         __rv
       BODY
+    elsif method_sig.effective_return_type.is_a?(T::Private::Types::SimplePairUnion)
+      # Inline pair union return check
+      setup_lines << "_rt_a = method_sig.effective_return_type.instance_variable_get(:@raw_a)"
+      setup_lines << "_rt_b = method_sig.effective_return_type.instance_variable_get(:@raw_b)"
+      body_code = <<~BODY
+        #{check_code}
+        __rv = #{fwd_code}
+        unless __rv.is_a?(_rt_a) || __rv.is_a?(_rt_b)
+          message = method_sig.effective_return_type.error_message_for_obj(__rv)
+          if message
+            CallValidation.report_error(method_sig, message, 'Return value', nil, method_sig.effective_return_type, __rv, caller_offset: -1)
+          end
+        end
+        __rv
+      BODY
     else
       body_code = <<~BODY
         #{check_code}
         __rv = #{fwd_code}
-        message = method_sig.effective_return_type.error_message_for_obj(__rv)
-        if message
-          CallValidation.report_error(method_sig, message, 'Return value', nil, method_sig.effective_return_type, __rv, caller_offset: -1)
+        unless method_sig.effective_return_type.valid?(__rv)
+          message = method_sig.effective_return_type.error_message_for_obj(__rv)
+          if message
+            CallValidation.report_error(method_sig, message, 'Return value', nil, method_sig.effective_return_type, __rv, caller_offset: -1)
+          end
         end
         __rv
       BODY
