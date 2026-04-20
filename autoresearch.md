@@ -205,12 +205,37 @@ kwargs methods (bench kwargs is void, so no bench impact).
 | Run 21 | T.nilable cache | 65,311 | -14.5% | -68.2% |
 | Run 23-26 | YJIT + micro + nil | ~65,500 | ~0% | -68.1% |
 
-**Summary: 205,281 → ~65,500 µs (-68.1%), 300,001 → 1 total_objects (-99.999%)**
+*(Bench expanded from 21→34 calls/iter across runs 27-35)*
 
-The remaining ~65µs/rep is dominated by fundamental Ruby method dispatch overhead
-(~15-20ns per frame × 21 calls × 50K iterations) and `is_a?` type checks (~5ns each).
-Kwargs calls are 2.6× more expensive than positional (139ns vs 53ns) due to Ruby's
-keyword argument parsing overhead, which cannot be optimized at the application level.
+| Run 27-29 | rest-args + iseq.to_a | 22,692 | N/A¹ | — |
+| Run 30-35 | inline returns + kwargs | 22,692 | ~0% | — |
+| **Run 36** | **skip &blk unused params** | **17,531** | **-22.7%** | — |
+| Run 37-39 | boot-time optimizations | 17,212 | ~0% call | — |
+
+¹ Bench calls/iter changed — not directly comparable to earlier runs.
+
+**Per-call summary (34 calls/iter × 50K iter, best of 3, Ruby 4.0.1 YJIT):**
+
+| Call type | ns/call |
+|-----------|---------|
+| T.must | 5.4 |
+| no_args | 6.2 |
+| T.let | 11.1 |
+| integer_param | 17.7 |
+| nilable_param | 18.0 |
+| returns_int | 18.1 |
+| kwargs_full | 22.1 |
+| five_args | 21.9 |
+| block_skip (unused &blk) | 21.5 |
+| T.let_nilable | 26.8 |
+| rest_args | 51.9 |
+| block_pass (used &blk) | 64.5 |
+
+**Overall: 205,281 → 17,212 µs (91.6% reduction), 300,001 → 1 total_objects (99.999% reduction)**
+
+Per-call overhead is now 5-22ns for typical methods, dominated by Ruby method dispatch
+and `is_a?` type checks. Remaining outliers are rest_args (splat Array allocation) and
+block_pass (inherent block capture cost).
 
 ## Key Learnings
 

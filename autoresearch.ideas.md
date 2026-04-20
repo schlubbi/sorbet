@@ -76,4 +76,23 @@
 ### From "Latency" (Manning) + allocation reduction patterns
 - [ ] Object pooling for Signature metadata — if Signature objects are created per-method-definition, consider interning/pooling for methods with identical type signatures. Same arg types → same Signature (p.165: "avoiding memory allocation with static allocation or object pooling")
 - [~] Extend alias_method approach to fast/medium validators — if bind_call overhead also affects positional-only forwarding (unlikely for 0-alloc positional bind_call, but verify), the alias pattern could save ~30ns per call for ALL tiers
-- [~] Skip &blk forwarding when method doesn't use blocks (iseq detection)
+- [x] Skip &blk forwarding when method doesn't use blocks (iseq detection) — **KEEP: Removed early-return for :block params in _method_needs_block_forwarding?, iseq analysis alone correctly detects all usage. 63% reduction for unused-block methods (60ns→22ns). Run 36.**
+
+## Explored this session (diminishing returns confirmed)
+
+- [x] `equal?` vs `is_a?` for boolean checks — identical in YJIT (~1-2% noise)
+- [x] `T.must` nil? alternative — identical performance
+- [x] `case/when` for union checks — 12% SLOWER than `is_a? || is_a?`
+- [x] `module_exec` vs `send` for define_method — only 4% difference, not worth risk
+- [x] `while` loop vs `each` iteration — `each` is slightly FASTER in YJIT Ruby 4.0
+- [x] eval frozen_string_literal inheritance — eval does NOT inherit pragma, but no hot-path strings
+- [x] Signature.new optimization — boot-time only, no per-call impact
+- [x] T::Types::Simple pool — already uses WeakMap cache
+- [x] `alias_method` for alias installation — can't use because original already replaced
+- [x] `define_method(name, proc)` vs `define_method(name, &proc)` — &proc form is 18% faster (NEVER change)
+
+## Boot-time optimizations (this session)
+
+- [x] Use `Method#arity >= 0` instead of `parameters.all?` for fixed-arity check — 15-20x faster per method. Run 37.
+- [x] Use Signature data instead of `Method#parameters` in kwargs validator — avoids Array-of-Arrays allocation. Run 38.
+- [x] Cache `DeclState.current` in `_on_method_added` local variable — saves 2-3 Thread.current lookups per method. Run 39.
