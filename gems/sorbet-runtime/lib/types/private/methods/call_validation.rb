@@ -586,19 +586,12 @@ module T::Private::Methods::CallValidation
   # skippable block type, and ≤2 optional kwargs.
   def self.create_validator_kwargs_skip_block_type(mod, original_method, method_sig, original_visibility, alias_name = nil)
     sentinel = KWARGS_NOT_PROVIDED
-    params = original_method.parameters
 
-    # Classify parameters
-    pos_params = []
-    req_kw_params = []
-    opt_kw_params = []
-    params.each do |kind, name|
-      case kind
-      when :req then pos_params << name
-      when :keyreq then req_kw_params << name
-      when :key then opt_kw_params << name
-      end
-    end
+    # Use Signature data instead of original_method.parameters to avoid
+    # allocating the Array-of-Arrays that Method#parameters returns.
+    pos_params = method_sig.arg_types.map { |name, _| name }
+    req_kw_params = method_sig.req_kwarg_names
+    opt_kw_params = method_sig.kwarg_types.keys - req_kw_params
 
     # Install the original method under a private alias if not already done
     # (In most cases, this is already done in create_validator_method)
