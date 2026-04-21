@@ -83,6 +83,10 @@ module SigBench
     sig { params(x: Integer).returns(Integer) }
     def run(x); x; end
   end
+
+  # Nilable return (nilable_fast return path)
+  sig { params(x: T.nilable(Integer)).returns(T.nilable(Integer)) }
+  def self.nilable_return(x); x; end
 end
 
 EXAMPLE = SigBench::Example.new
@@ -149,6 +153,10 @@ AR.bench(n_iter: N, warmup: 2000) do
 
   # Instance method
   BENCH_INSTANCE.run(1)
+
+  # Nilable return
+  SigBench.nilable_return(1)
+  SigBench.nilable_return(nil)
 
   # T.let / T.must
   T.let(1, Integer)
