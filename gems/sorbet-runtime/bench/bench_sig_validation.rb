@@ -77,6 +77,13 @@ module SigBench
   sig { params(args: Integer).void }
   def self.rest_args(*args); end
 
+  # Optional positional args (specialized validator — avoids *args splat)
+  sig { params(a: Integer, b: String).returns(String) }
+  def self.opt_positional(a, b="hello"); "ok"; end
+
+  sig { params(a: Integer, b: String, c: Float).returns(String) }
+  def self.opt_positional3(a, b="hi", c=1.0); "ok"; end
+
   # Instance method (verify same perf as class methods)
   class InstanceExample
     extend T::Sig
@@ -150,6 +157,12 @@ AR.bench(n_iter: N, warmup: 2000) do
 
   # Rest args (slow path)
   SigBench.rest_args(1, 2, 3)
+
+  # Optional positional
+  SigBench.opt_positional(1, "world")
+  SigBench.opt_positional(1)
+  SigBench.opt_positional3(1, "x", 2.0)
+  SigBench.opt_positional3(1)
 
   # Instance method
   BENCH_INSTANCE.run(1)
