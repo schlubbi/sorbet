@@ -149,7 +149,7 @@ module T::Private::Methods::CallValidation
       T::Private::DeclState.current.without_on_method_added do
         # Install the original method under a private alias so validators
         # can forward via direct method call instead of bind_call.
-        alias_name = :"__sorbet_orig_#{method_sig.method_name}"
+        alias_name = :"__sorbet_orig_#{mod.object_id}_#{method_sig.method_name}"
         mod.send(:define_method, alias_name, original_method)
         mod.send(:private, alias_name)
 
@@ -356,10 +356,9 @@ module T::Private::Methods::CallValidation
   # Eliminates UnboundMethod#bind_call overhead while keeping the generic
   # each_args_value_type iteration for rest/keyrest/complex signatures.
   def self._create_slow_alias_validator(mod, method_sig, original_visibility, alias_name, check_block:)
-    mod.module_exec do
-      private
-      define_method(alias_name, method_sig.method)
-    end
+    # The alias was already installed by create_validator_method with original_method.
+    # Do NOT re-create it here — method_sig.method may resolve to a previously-installed
+    # validator in some cases, and re-creation is redundant at best.
 
     _method_sig = method_sig
     _return_type = method_sig.effective_return_type
@@ -421,6 +420,7 @@ module T::Private::Methods::CallValidation
     mod.module_exec do
       define_method(method_sig.method_name, validator)
     end
+    mod.send(:ruby2_keywords, method_sig.method_name) if mod.respond_to?(:ruby2_keywords, true)
     mod.send(original_visibility, method_sig.method_name)
   end
 
@@ -577,6 +577,7 @@ module T::Private::Methods::CallValidation
     mod.module_exec do
       define_method(method_sig.method_name, validator)
     end
+    mod.send(:ruby2_keywords, method_sig.method_name) if mod.respond_to?(:ruby2_keywords, true)
     mod.send(original_visibility, method_sig.method_name)
   end
 
@@ -596,7 +597,7 @@ module T::Private::Methods::CallValidation
     # Install the original method under a private alias if not already done
     # (In most cases, this is already done in create_validator_method)
     if alias_name.nil?
-      alias_name = :"__sorbet_orig_#{method_sig.method_name}"
+      alias_name = :"__sorbet_orig_#{mod.object_id}_#{method_sig.method_name}"
       T::Private::DeclState.current.without_on_method_added do
         T::Configuration.without_ruby_warnings do
           mod.send(:define_method, method_sig.method_name, original_method)
