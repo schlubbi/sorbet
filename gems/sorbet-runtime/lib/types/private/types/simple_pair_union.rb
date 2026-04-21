@@ -40,6 +40,12 @@ class T::Private::Types::SimplePairUnion < T::Types::Union
     ]
   end
 
+  # Returns true if nil is a valid member of this union (i.e., one component is NilClass).
+  # Used by call_validation to short-circuit nil values with nil? instead of is_a?.
+  def nil_valid?
+    @raw_a.equal?(NilClass) || @raw_b.equal?(NilClass)
+  end
+
   # overrides Union
   def unwrap_nilable
     a_nil = @raw_a.equal?(NilClass)
