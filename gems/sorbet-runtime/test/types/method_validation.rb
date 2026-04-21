@@ -680,6 +680,65 @@ module Opus::Types::Test
       end
     end
 
+    describe "high-arity fast path (5+ args)" do
+      it "validates 5-arg method with simple types" do
+        @mod.sig { params(a: Integer, b: Integer, c: Integer, d: Integer, e: Integer).returns(Integer) }
+        def @mod.foo(a, b, c, d, e); a + e; end
+        assert_equal(6, @mod.foo(1, 2, 3, 4, 5))
+      end
+
+      it "reports error on wrong type for arg 5" do
+        @mod.sig { params(a: Integer, b: Integer, c: Integer, d: Integer, e: Integer).void }
+        def @mod.foo(a, b, c, d, e); end
+        err = assert_raises(TypeError) { @mod.foo(1, 2, 3, 4, "bad") }
+        assert_match(/Parameter 'e'/, err.message)
+      end
+
+      it "validates 8-arg method with simple types" do
+        @mod.sig { params(a: Integer, b: String, c: Integer, d: String, e: Integer, f: String, g: Integer, h: String).void }
+        def @mod.foo(a, b, c, d, e, f, g, h); end
+        @mod.foo(1, "b", 3, "d", 5, "f", 7, "h")
+      end
+
+      it "validates 5-arg method with nilable types" do
+        @mod.sig { params(a: T.nilable(Integer), b: Integer, c: Integer, d: Integer, e: T.nilable(String)).void }
+        def @mod.foo(a, b, c, d, e); end
+        @mod.foo(nil, 2, 3, 4, nil)
+        @mod.foo(1, 2, 3, 4, "hello")
+      end
+
+      it "validates 5-arg method with medium (complex) types" do
+        @mod.sig { params(a: T.any(Integer, String), b: Integer, c: Integer, d: Integer, e: T.any(Integer, Float)).void }
+        def @mod.foo(a, b, c, d, e); end
+        @mod.foo("str", 2, 3, 4, 1.5)
+        @mod.foo(1, 2, 3, 4, 42)
+      end
+
+      it "validates 5-arg procedure (void return)" do
+        @mod.sig { params(a: Integer, b: Integer, c: Integer, d: Integer, e: Integer).void }
+        def @mod.foo(a, b, c, d, e); end
+        @mod.foo(1, 2, 3, 4, 5)
+      end
+
+      it "validates 5-arg method with skip_return (T.anything)" do
+        @mod.sig { params(a: Integer, b: Integer, c: Integer, d: Integer, e: Integer).returns(T.anything) }
+        def @mod.foo(a, b, c, d, e); "any value"; end
+        assert_equal("any value", @mod.foo(1, 2, 3, 4, 5))
+      end
+
+      it "validates return type for high-arity method" do
+        @mod.sig { params(a: Integer, b: Integer, c: Integer, d: Integer, e: Integer).returns(String) }
+        def @mod.foo(a, b, c, d, e); a.to_s; end
+        assert_equal("1", @mod.foo(1, 2, 3, 4, 5))
+        err = assert_raises(TypeError) do
+          @mod.sig { params(a: Integer, b: Integer, c: Integer, d: Integer, e: Integer).returns(String) }
+          def @mod.bar(a, b, c, d, e); a; end
+          @mod.bar(1, 2, 3, 4, 5)
+        end
+        assert_match(/Return value/, err.message)
+      end
+    end
+
     class A
       def foo; end
     end
